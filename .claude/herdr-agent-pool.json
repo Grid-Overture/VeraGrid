@@ -1,0 +1,21 @@
+{
+  "$comment": "herdr-agent-pool settings for Grid Overture's VeraGrid fork. Pull requests target go/v7.0. Pool mode: a coordinator in the main checkout and its integrators. The merge gate is the fork's GitHub CI on the pull request head (checks.integrator ci).",
+  "base_branch": "go/v7.0",
+  "coordinator_name": "coordinator-veragrid",
+  "integrator_name": "integrator-veragrid",
+  "integrators": {
+    "min": 1,
+    "max": 2
+  },
+  "agent_args": [
+    "--strict-mcp-config",
+    "--tools",
+    "Bash,Read,Edit,Write,Glob,Grep,Skill,ToolSearch,AskUserQuestion",
+    "--append-system-prompt-file",
+    ".claude/prompts/developer.md"
+  ],
+  "checks": {
+    "integrator": "ci",
+    "ci_wait_minutes": 45
+  }
+}

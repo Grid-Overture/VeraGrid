@@ -1,0 +1,26 @@
+name: GO short-circuit tests
+
+on:
+  pull_request:
+    branches: [ "go/v7.0" ]
+  push:
+    branches: [ "go/v7.0" ]
+
+permissions:
+  contents: read
+
+jobs:
+  short-circuit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@v6
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv -r requirements.txt
+      - name: Short-circuit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv/bin/python -m pytest src/tests/ShortCircuit -q -p no:cacheprovider
