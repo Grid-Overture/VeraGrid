@@ -272,13 +272,15 @@ def test_left_out_sources_are_named_once() -> None:
     grid.add_generator(target, vg.Generator(name='PV2', is_static_generator=True))
     grid.add_external_grid(target, vg.ExternalGrid(name='Boundary', mode=ExternalGridMode.PQ, P=1.0))
     grid.add_hvdc(vg.HvdcLine(bus_from=source, bus_to=other, name='HVDC1'))
+    grid.add_statcom(target, vg.STATCOM(name='STATCOM1'))
+    grid.add_current_injection(target, vg.CurrentInjection(name='I1', Ir=5.0))
     add_iec_fault(grid, source)
     add_iec_fault(grid, target)
     driver = run(grid)
 
     assert_current(driver, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
     named = [entry.device for entry in driver.logger.entries if 'source not included' in entry.msg]
-    assert sorted(named) == ['Boundary', 'HVDC1', 'PV1', 'PV2']
+    assert sorted(named) == ['Boundary', 'HVDC1', 'PV1', 'PV2', 'STATCOM1']
     assert sum('correction factors' in msg for msg in messages(driver, LogSeverity.Warning)) == 1
 
 
@@ -453,6 +455,78 @@ def test_branch_without_impedance(x: float, computed: bool) -> None:
         assert_current(driver, bus=2, event=0, un=10.0, zk=0.02 + 0.3j)
     else:
         assert_not_computed(driver, 0, 'branches without impedance')
+
+
+def merged_grid(link: vg.Transformer2W | vg.Switch, source: vg.Bus, near: vg.Bus, behind: vg.Bus, far: vg.Bus,
+                reverse: bool) -> vg.MultiCircuit:
+    """Generator (source) - line (near) - link that VeraGrid merges (behind) - line (far), in p.u."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    for bus in ((far, behind, near, source) if reverse else (source, near, behind, far)):
+        grid.add_bus(bus)
+    grid.add_generator(source, vg.Generator(name='G', r1=0.01, x1=0.2))
+    grid.add_line(vg.Line(bus_from=source, bus_to=near, r=0.01, x=0.1))
+    grid.add_branch(link)
+    grid.add_line(vg.Line(bus_from=behind, bus_to=far, r=0.01, x=0.1))
+    for bus in (source, near, behind, far):
+        add_iec_fault(grid, bus)
+    return grid
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('v_low,hv,lv,computed', [(0.4, 10.0, 0.4, True), (0.4, 10.5, 0.42, True),
+                                                  (0.05, 10.0, 0.05, True), (0.4, 10.5, 0.4, False)])
+def test_transformer_without_impedance(v_low: float, hv: float, lv: float, computed: bool, reverse: bool) -> None:
+    """
+    VeraGrid merges the two buses of a transformer of 0 p.u., whatever their order. Each one keeps its own
+    nominal voltage, with its factor. A ratio different from that of the nominal voltages would be lost.
+    """
+    source, near = vg.Bus(name='Source', Vnom=10.0, is_slack=True), vg.Bus(name='Near', Vnom=10.0)
+    behind, far = vg.Bus(name='Behind', Vnom=v_low), vg.Bus(name='Far', Vnom=v_low)
+    link = vg.Transformer2W(bus_from=near, bus_to=behind, name='T0', HV=hv, LV=lv, nominal_power=SBASE,
+                            r=0.0, x=0.0)
+    grid = merged_grid(link, source, near, behind, far, reverse)
+    driver = run(grid)
+
+    for event, (bus, z_pu) in enumerate([(source, 0.01 + 0.2j), (near, 0.02 + 0.3j),
+                                         (behind, 0.02 + 0.3j), (far, 0.03 + 0.4j)]):
+        if not computed:
+            assert_not_computed(driver, event, 'ratio is not that of the nominal voltages')
+            assert any(entry.value == 'T0' for entry in driver.logger.entries)
+        elif bus.Vnom < 0.1:
+            assert_not_computed(driver, event, 'no voltage factor')
+        else:
+            assert_current(driver, bus=grid.buses.index(bus), event=event, un=bus.Vnom,
+                           zk=z_pu * bus.Vnom ** 2 / SBASE)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('active', [True, False])
+def test_switch_between_different_nominal_voltages(active: bool, reverse: bool) -> None:
+    """A closed switch has no ratio: between two nominal voltages, the merged bus would invent one."""
+    source, near = vg.Bus(name='Source', Vnom=10.0, is_slack=True), vg.Bus(name='Near', Vnom=10.0)
+    behind, far = vg.Bus(name='Behind', Vnom=11.0), vg.Bus(name='Far', Vnom=11.0)
+    grid = merged_grid(vg.Switch(bus_from=near, bus_to=behind, name='S', active=active),
+                       source, near, behind, far, reverse)
+    driver = run(grid)
+
+    if active:
+        assert_not_computed(driver, 1, 'ratio is not that of the nominal voltages')
+        assert_not_computed(driver, 2, 'ratio is not that of the nominal voltages')
+    else:
+        assert_current(driver, bus=grid.buses.index(near), event=1, un=10.0, zk=0.02 + 0.3j)
+        assert_not_computed(driver, 2, 'no short-circuit source')
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_voltage_warning_is_that_of_the_faulted_bus(reverse: bool) -> None:
+    """Only the fault on the 500 kV side of a transformer of 0 p.u. has a voltage factor the standard leaves open."""
+    source, near = vg.Bus(name='Source', Vnom=500.0, is_slack=True), vg.Bus(name='Near', Vnom=500.0)
+    behind, far = vg.Bus(name='Behind', Vnom=220.0), vg.Bus(name='Far', Vnom=220.0)
+    link = vg.Transformer2W(bus_from=near, bus_to=behind, name='T0', HV=500.0, LV=220.0, nominal_power=SBASE,
+                            r=0.0, x=0.0)
+    driver = run(merged_grid(link, source, near, behind, far, reverse))
+    warned = [entry.device for entry in driver.logger.entries if '420 kV' in entry.msg]
+    assert sorted(warned) == ['SC Near', 'SC Source']
 
 
 def test_methods_can_be_mixed_in_one_run() -> None:

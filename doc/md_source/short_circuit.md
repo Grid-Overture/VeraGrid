@@ -424,11 +424,12 @@ bus of the event. Branch currents and voltages are not calculated.
 
 - **Sources:** generators, batteries and synchronous compensators with their
   $r_1 + jx_1$, and external grids in `VD` or `PV` mode with their $r + jx$.
-  Static generators, VSC and HVDC links are left out, and the logger names them.
-- **Network:** loads, shunts, line capacitances and magnetising admittances are
-  neglected, and the taps are in their main position. The resistance of lines is
-  taken at 20 °C from their `alpha` and `temp_base`, whatever the temperature
-  option of the power flow.
+  Static generators, STATCOMs, VSC and HVDC links are left out, and the logger
+  names them.
+- **Network:** loads (current injections included), shunts, line capacitances and
+  magnetising admittances are neglected, and the taps are in their main position.
+  The resistance of lines is taken at 20 °C from their `alpha` and `temp_base`,
+  whatever the temperature option of the power flow.
 - **Voltage factor:** $c_{max}$ is 1.10 from 100 V up; below it, the fault is not
   calculated. At low voltage it is the factor for a tolerance of ±10 %. Above
   420 kV the 2016 edition defines none, so the factor of the 2001 edition is used
@@ -438,7 +439,9 @@ bus of the event. Branch currents and voltages are not calculated.
   impedances.
 
 A fault that cannot be calculated has `fault_solved` equal to 0, and the logger
-gives the reason: for instance, a source without a short-circuit impedance.
+gives the reason: for instance, a source without a short-circuit impedance, or a
+closed switch or a transformer of 0 p.u. whose ratio is not that of the nominal
+voltages of its buses.
 
 ### Single Line-to-Ground Fault (SLG)
 

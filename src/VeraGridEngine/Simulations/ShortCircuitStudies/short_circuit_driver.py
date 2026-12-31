@@ -736,11 +736,12 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                         nc=island,
                                         resistance=iec_resistance[island.passive_branch_data.original_idx],
                                         bus_index=island_bus_index,
+                                        circuit_nc=nc,
+                                        circuit_bus_index=bus_idx,
                                         fault_type=sc_definition.fault_type,
                                         fault_impedance=sc_definition.get_fault_impedance(),
                                         case=self.options.iec_case,
                                         external_grids=external_grids,
-                                        hvdc_data=nc.hvdc_data,
                                         left_out=iec_left_out,
                                         name=sc_definition.name,
                                         logger=self.logger

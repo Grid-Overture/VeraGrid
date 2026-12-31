@@ -21,6 +21,7 @@ from VeraGridEngine.basic_structures import BoolVec, CxVec, IntVec, Logger, StrV
 from VeraGridEngine.DataStructures.generator_data import GeneratorData
 from VeraGridEngine.DataStructures.hvdc_data import HvdcData
 from VeraGridEngine.DataStructures.numerical_circuit import NumericalCircuit
+from VeraGridEngine.DataStructures.passive_branch_data import PassiveBranchData
 from VeraGridEngine.Devices.Branches.line import Line
 from VeraGridEngine.Devices.Injections.external_grid import ExternalGrid
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_sequences import (
@@ -165,6 +166,23 @@ def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc
     ).Ybus
 
 
+def get_lost_ratios(branches: PassiveBranchData, buses: IntVec) -> StrVec:
+    """
+    Merged branches whose transformation ratio is lost.
+
+    VeraGrid merges the buses of a closed switch and of a branch of exactly 0 p.u., and gives them one voltage
+    in per unit. That is right only if the ratio of the branch is that of the nominal voltages of its buses:
+    otherwise its virtual taps differ, and the impedances seen through it would be wrong.
+
+    :param branches: Branches of the whole circuit, after merging the buses
+    :param buses: Buses connected to the faulted bus (indices of the whole circuit)
+    :return: Names of the branches
+    """
+    merged: BoolVec = branches.active.astype(bool) & branches.reducible.astype(bool) & (branches.F == branches.T)
+    has_ratio: BoolVec = ~np.isclose(branches.virtual_tap_f, branches.virtual_tap_t, rtol=1e-9, atol=0.0)
+    return branches.names[merged & has_ratio & np.isin(branches.F, buses)]
+
+
 class Iec60909Sources:
     """
     Short-circuit sources of the part of a network connected to the faulted bus.
@@ -235,8 +253,13 @@ def get_sources(nc: NumericalCircuit,
     sources.add_machines(data=nc.battery_data, device_type=DeviceType.BatteryDevice, connected=connected)
 
     shunts = nc.shunt_data
-    for k in np.flatnonzero(connected[shunts.bus_idx] & shunts.is_synchronous_compensator):
-        sources.add(name=shunts.names[k], bus=shunts.bus_idx[k], z=complex(shunts.r1[k], shunts.x1[k]))
+    for k in np.flatnonzero(connected[shunts.bus_idx]):
+        if shunts.is_synchronous_compensator[k]:
+            sources.add(name=shunts.names[k], bus=shunts.bus_idx[k], z=complex(shunts.r1[k], shunts.x1[k]))
+        elif shunts.is_statcom[k]:
+            sources.left_out[shunts.idtag[k]] = (DeviceType.StatcomDevice.value, shunts.names[k])
+        else:
+            pass
 
     # static generators and external grids are compiled among the loads
     loads = nc.load_data
@@ -284,11 +307,12 @@ def log_iec60909_scope(left_out: Dict[str, Tuple[str, str]], logger: Logger) -> 
 def short_circuit_iec60909(nc: NumericalCircuit,
                            resistance: Vec,
                            bus_index: int,
+                           circuit_nc: NumericalCircuit,
+                           circuit_bus_index: int,
                            fault_type: FaultType,
                            fault_impedance: complex,
                            case: Iec60909Case,
                            external_grids: Dict[str, ExternalGrid],
-                           hvdc_data: HvdcData,
                            left_out: Dict[str, Tuple[str, str]],
                            name: str,
                            logger: Logger) -> Tuple[complex, complex] | None:
@@ -308,20 +332,25 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     initial symmetrical short-circuit current I"k (see 3.5), the nominal system voltage Un (see 3.13) and the
     factor √3".
 
+    A closed switch or a branch of 0 p.u. merges its buses into one, but each keeps its own nominal voltage: Un
+    is that of the bus of the event, not that of the bus it was merged into.
+
     :param nc: NumericalCircuit of the island
     :param resistance: Series resistance of the branches of the island (p.u.)
-    :param bus_index: Faulted bus index in the island
+    :param bus_index: Faulted bus index in the island: the bus that represents the merged ones
+    :param circuit_nc: NumericalCircuit of the whole circuit, already split into islands
+    :param circuit_bus_index: Index of the bus of the event in the whole circuit
     :param fault_type: FaultType
     :param fault_impedance: Fault impedance of the event (p.u.)
     :param case: Maximum or minimum short-circuit currents
     :param external_grids: External grids of the circuit by idtag
-    :param hvdc_data: HVDC lines of the whole circuit
     :param left_out: Sources not modelled yet, by idtag. Those of this fault are added if it is computed.
     :param name: Name of the short-circuit event, for the logger
     :param logger: Logger that receives the reason when the current is not computed
     :return: I"k (kA) with its angle from the equivalent source, and S"k (MVA); None if not computed
     """
-    v_nom: float = float(nc.bus_data.Vnom[bus_index])
+    v_nom: float = float(circuit_nc.bus_data.Vnom[circuit_bus_index])
+    bus_name: str = circuit_nc.bus_data.names[circuit_bus_index]
     c: float | None = get_voltage_factor(v_nom=v_nom, case=case)
 
     if case != Iec60909Case.max:
@@ -338,7 +367,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
         return None
     elif nc.bus_data.is_dc[bus_index]:
         logger.add_error(msg="IEC 60909: the faulted bus is a DC bus",
-                         device=name, value=nc.bus_data.names[bus_index], expected_value="AC bus")
+                         device=name, value=bus_name, expected_value="AC bus")
         return None
     elif c is None:
         logger.add_error(msg="IEC 60909: no voltage factor for the nominal voltage of the faulted bus",
@@ -362,15 +391,26 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     else:
         pass
 
+    lost_ratios: StrVec = get_lost_ratios(branches=circuit_nc.passive_branch_data,
+                                          buses=nc.bus_data.original_idx[connected])
+    if len(lost_ratios) > 0:
+        logger.add_error(msg="IEC 60909: branches without impedance whose ratio is not that of the nominal "
+                             "voltages of their buses",
+                         device=name, value=", ".join(lost_ratios),
+                         expected_value="Impedance, or the ratio of the nominal voltages")
+        return None
+    else:
+        pass
+
     sources: Iec60909Sources = get_sources(nc=nc, connected=connected,
-                                           external_grids=external_grids, hvdc_data=hvdc_data)
+                                           external_grids=external_grids, hvdc_data=circuit_nc.hvdc_data)
     if len(sources.without_impedance) > 0:
         logger.add_error(msg="IEC 60909: sources without short-circuit impedance connected to the faulted bus",
                          device=name, value=", ".join(sources.without_impedance), expected_value="r1 + j·x1")
         return None
     elif not np.any(sources.y_bus):
         logger.add_error(msg="IEC 60909: no short-circuit source connected to the faulted bus",
-                         device=name, value=nc.bus_data.names[bus_index],
+                         device=name, value=bus_name,
                          expected_value="At least one source with r1 + j·x1")
         return None
     else:
