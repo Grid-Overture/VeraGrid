@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MPL-2.0
 from typing import Tuple
 
-from VeraGridEngine.enumerations import FaultType, MethodShortCircuit, PhasesShortCircuit
+from VeraGridEngine.enumerations import FaultType, Iec60909Case, MethodShortCircuit, PhasesShortCircuit
 from VeraGridEngine.Simulations.options_template import OptionsTemplate
 from VeraGridEngine.Devices.Parents.editable_device import GCProp
 
@@ -26,6 +26,7 @@ class ShortCircuitOptions(OptionsTemplate):
         "branch_fault_r",
         "branch_fault_x",
         "verbose",
+        "iec_case",
     )
 
     LOCAL_PROPERTY_DECLARATIONS: Tuple[GCProp, ...] = (
@@ -39,6 +40,7 @@ class ShortCircuitOptions(OptionsTemplate):
         GCProp(key="branch_fault_r", tpe=int),
         GCProp(key="branch_fault_x", tpe=int),
         GCProp(key="verbose", tpe=int),
+        GCProp(key="iec_case", tpe=Iec60909Case),
     )
 
     def __init__(self,
@@ -51,7 +53,8 @@ class ShortCircuitOptions(OptionsTemplate):
                  fault_x: float = 1e-20,
                  verbose: int = 0,
                  method=MethodShortCircuit.sequences,
-                 phases=PhasesShortCircuit.abc):
+                 phases=PhasesShortCircuit.abc,
+                 iec_case: Iec60909Case = Iec60909Case.max):
         """
         :param bus_index: Index of the bus failed (used if mid_line_fault is False)
         :param fault_type: fault type among 3x, LG, LL and LLG possibilities
@@ -62,6 +65,7 @@ class ShortCircuitOptions(OptionsTemplate):
         :param fault_r: Fault resistance
         :param fault_x: Fault reactance
         :param verbose: Verbosity level
+        :param iec_case: Maximum or minimum short-circuit currents (used by the iec60909 method only)
         """
         OptionsTemplate.__init__(self, name="ShortCircuitOptions")
 
@@ -85,3 +89,4 @@ class ShortCircuitOptions(OptionsTemplate):
 
         self.verbose = verbose
 
+        self.iec_case: Iec60909Case = iec_case

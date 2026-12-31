@@ -1,0 +1,405 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: MPL-2.0
+"""
+Maximum three-phase initial short-circuit current of IEC 60909-0:2016 against hand calculations.
+
+The hand calculations are in ohms: I"k = c·Un / (√3·Zk), Formula (33), with Zk at the faulted bus.
+"""
+from __future__ import annotations
+
+from typing import List
+
+import numpy as np
+import pytest
+
+import VeraGridEngine.api as vg
+from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import get_voltage_factor
+from VeraGridEngine.enumerations import (ExternalGridMode, FaultType, Iec60909Case, LogSeverity, MethodShortCircuit,
+                                         PhasesShortCircuit)
+
+SBASE: float = 100.0
+
+
+def add_iec_fault(grid: vg.MultiCircuit, bus: vg.Bus, **kwargs) -> vg.ShortCircuitEvent:
+    """Add an IEC 60909 event at a bus, three-phase unless stated otherwise."""
+    event = vg.ShortCircuitEvent(device=bus, name='SC ' + bus.name, method=MethodShortCircuit.iec60909, **kwargs)
+    grid.add_short_circuit_event(event)
+    return event
+
+
+def run(grid: vg.MultiCircuit,
+        options: vg.ShortCircuitOptions | None = None,
+        pf_options: vg.PowerFlowOptions | None = None) -> vg.ShortCircuitDriver:
+    """Run the driver without any power flow."""
+    driver = vg.ShortCircuitDriver(grid=grid,
+                                   options=vg.ShortCircuitOptions() if options is None else options,
+                                   pf_options=pf_options,
+                                   pf_results=None,
+                                   pf_results3ph=None)
+    driver.run()
+    return driver
+
+
+def messages(driver: vg.ShortCircuitDriver, severity: LogSeverity) -> List[str]:
+    """Messages of the logger with a given severity."""
+    return [entry.msg for entry in driver.logger.entries if entry.severity == severity]
+
+
+def assert_current(driver: vg.ShortCircuitDriver, bus: int, event: int, un: float, zk: complex) -> None:
+    """Check I"k and S"k of one event against the short-circuit impedance in ohms."""
+    ik: float = 1.10 * un / (np.sqrt(3.0) * abs(zk))
+    assert driver.results.fault_solved[event] == 1, str(driver.logger)
+    assert abs(driver.results.ICurrent[bus, event]) == pytest.approx(ik, rel=1e-6)
+    assert abs(driver.results.SCpower[bus, event]) == pytest.approx(np.sqrt(3.0) * un * ik, rel=1e-6)
+    assert np.count_nonzero(driver.results.ICurrent[:, event]) == 1
+
+
+def assert_not_computed(driver: vg.ShortCircuitDriver, event: int, reason: str) -> None:
+    """Check that an event has no result and that its reason is in the logger."""
+    assert driver.results.fault_solved[event] == 0
+    assert not np.any(driver.results.ICurrent[:, event])
+    assert not np.any(driver.results.SCpower[:, event])
+    assert any(reason in msg for msg in messages(driver, LogSeverity.Error)), str(driver.logger)
+
+
+def radial_grid(**line_kwargs) -> vg.MultiCircuit:
+    """A generator of 0.01 + j0.2 ohm and a line of 0.01 + j0.1 ohm at 10 kV (1 p.u. = 1 ohm)."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    source = grid.add_bus(vg.Bus(name='Source', Vnom=10.0, is_slack=True))
+    target = grid.add_bus(vg.Bus(name='Target', Vnom=10.0))
+    grid.add_generator(source, vg.Generator(name='G', r1=0.01, x1=0.2))
+    grid.add_line(vg.Line(bus_from=source, bus_to=target, name='L', r=0.01, x=0.1, **line_kwargs))
+    return grid
+
+
+def test_generator_and_line() -> None:
+    """Zk = ZG + ZL, without a power flow nor power flow options."""
+    grid = radial_grid()
+    for bus in grid.buses:
+        add_iec_fault(grid, bus)
+    driver = run(grid)
+
+    assert_current(driver, bus=0, event=0, un=10.0, zk=0.01 + 0.2j)
+    assert_current(driver, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
+    assert not driver.logger.has_errors()
+
+    # the angle is that of the current of an equivalent source at 0 degrees
+    assert np.angle(driver.results.ICurrent[1, 1]) == pytest.approx(-np.angle(0.02 + 0.3j), abs=1e-6)
+    assert driver.pf_options is None
+
+
+@pytest.mark.parametrize('hv,lv', [(110.0, 20.0), (115.0, 21.0)])
+@pytest.mark.parametrize('vector_group', [0, 5])
+def test_transformer(hv: float, lv: float, vector_group: int) -> None:
+    """
+    Generators on both sides of a transformer, whose rated voltages may differ from those of the buses.
+
+    Impedances are transferred with the rated transformation ratio, 5.1: "The impedances of the equipment in
+    superimposed or subordinated networks are to be divided or multiplied by the square of the rated
+    transformation ratio tr."
+    """
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    bus_hv = grid.add_bus(vg.Bus(name='HV', Vnom=110.0, is_slack=True))
+    bus_lv = grid.add_bus(vg.Bus(name='LV', Vnom=20.0))
+    grid.add_generator(bus_hv, vg.Generator(name='G1', r1=0.01, x1=0.1))
+    grid.add_generator(bus_lv, vg.Generator(name='G2', r1=0.02, x1=0.9))
+    transformer = vg.Transformer2W(bus_from=bus_hv, bus_to=bus_lv, name='T', HV=hv, LV=lv,
+                                   nominal_power=50.0, r=0.005, x=0.12)
+    transformer.vector_group_number = vector_group
+    grid.add_transformer2w(transformer)
+    add_iec_fault(grid, bus_hv)
+    add_iec_fault(grid, bus_lv)
+    driver = run(grid)
+
+    z_g1 = (0.01 + 0.1j) * 110.0 ** 2 / SBASE
+    z_g2 = (0.02 + 0.9j) * 20.0 ** 2 / SBASE
+    z_t_lv = (0.005 + 0.12j) * lv ** 2 / SBASE
+    tr = hv / lv
+
+    path_lv = z_g1 / tr ** 2 + z_t_lv
+    path_hv = (z_g2 + z_t_lv) * tr ** 2
+    assert_current(driver, bus=0, event=0, un=110.0, zk=z_g1 * path_hv / (z_g1 + path_hv))
+    assert_current(driver, bus=1, event=1, un=20.0, zk=z_g2 * path_lv / (z_g2 + path_lv))
+
+
+def test_mesh_with_two_sources() -> None:
+    """Two generators and a triangle of lines, reduced by hand with a delta-star transformation."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    a = grid.add_bus(vg.Bus(name='A', Vnom=10.0, is_slack=True))
+    b = grid.add_bus(vg.Bus(name='B', Vnom=10.0))
+    f = grid.add_bus(vg.Bus(name='F', Vnom=10.0))
+    z_ga, z_gb = 0.01 + 0.2j, 0.03 + 0.4j
+    z_ab, z_af, z_bf = 0.02 + 0.1j, 0.05 + 0.3j, 0.01 + 0.2j
+    grid.add_generator(a, vg.Generator(name='GA', r1=z_ga.real, x1=z_ga.imag))
+    grid.add_battery(b, vg.Battery(name='GB', r1=z_gb.real, x1=z_gb.imag))
+    for bus_from, bus_to, z in ((a, b, z_ab), (a, f, z_af), (b, f, z_bf)):
+        grid.add_line(vg.Line(bus_from=bus_from, bus_to=bus_to, r=z.real, x=z.imag))
+    add_iec_fault(grid, f)
+    driver = run(grid)
+
+    total = z_ab + z_af + z_bf
+    path_a = z_ga + z_ab * z_af / total
+    path_b = z_gb + z_ab * z_bf / total
+    assert_current(driver, bus=2, event=0, un=10.0, zk=z_af * z_bf / total + path_a * path_b / (path_a + path_b))
+
+
+def test_loads_shunts_and_taps_do_not_count() -> None:
+    """5.2 c), e), f) and g): taps in main position, no loads, line capacitances nor magnetising admittances."""
+    grid = radial_grid(b=0.5)
+    target = grid.buses[1]
+    low = grid.add_bus(vg.Bus(name='Low', Vnom=10.0))
+    grid.add_transformer2w(vg.Transformer2W(bus_from=target, bus_to=low, HV=10.0, LV=10.0, nominal_power=50.0,
+                                            r=0.0, x=0.1, g=0.01, b=-0.05, tap_module=1.1, tap_phase=0.2))
+    grid.add_load(target, vg.Load(P=20.0, Q=10.0, G=5.0, B=3.0, Ir=2.0, Ii=1.0))
+    grid.add_shunt(low, vg.Shunt(G=2.0, B=30.0))
+    add_iec_fault(grid, low)
+    driver = run(grid)
+
+    assert_current(driver, bus=2, event=0, un=10.0, zk=0.02 + 0.4j)
+
+
+def test_synchronous_compensator_is_a_source() -> None:
+    """A synchronous compensator is a source of r1 + j·x1, as in the sequences method."""
+    grid = radial_grid()
+    grid.generators.clear()
+    compensator = vg.SynchronousCompensator()
+    compensator.R1, compensator.X1 = 0.02, 0.5
+    grid.add_synchronous_compensator(grid.buses[0], compensator)
+    add_iec_fault(grid, grid.buses[1])
+    assert_current(run(grid), bus=1, event=0, un=10.0, zk=0.03 + 0.6j)
+
+
+@pytest.mark.parametrize('v_nom,c_max,c_min', [
+    (0.0, None, None), (0.099, None, None), (0.1, 1.10, 0.90), (0.4, 1.10, 0.90), (1.0, 1.10, 0.90),
+    (1.001, 1.10, 1.00), (230.0, 1.10, 1.00), (231.0, 1.10, 1.00), (420.0, 1.10, 1.00), (500.0, 1.10, 1.00),
+])
+def test_voltage_factor(v_nom: float, c_max: float | None, c_min: float | None) -> None:
+    """Table 1 at its limits, and the interpretation used where it defines no factor."""
+    assert get_voltage_factor(v_nom, Iec60909Case.max) == c_max
+    assert get_voltage_factor(v_nom, Iec60909Case.min) == c_min
+
+
+@pytest.mark.parametrize('v_nom,warned', [(400.0, False), (500.0, True)])
+def test_above_420_kv_is_warned(v_nom: float, warned: bool) -> None:
+    """The factor the standard does not define is used with a warning."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    bus = grid.add_bus(vg.Bus(name='B', Vnom=v_nom, is_slack=True))
+    grid.add_generator(bus, vg.Generator(name='G', r1=0.0, x1=0.1))
+    add_iec_fault(grid, bus)
+    driver = run(grid)
+
+    assert_current(driver, bus=0, event=0, un=v_nom, zk=0.1j * v_nom ** 2 / SBASE)
+    assert any('420 kV' in msg for msg in messages(driver, LogSeverity.Warning)) == warned
+
+
+@pytest.mark.parametrize('ignored', [False, True])
+def test_single_bus_island(ignored: bool) -> None:
+    """A single bus with a generator has a current, unless the options ignore such islands."""
+    grid = radial_grid()
+    alone = grid.add_bus(vg.Bus(name='Alone', Vnom=10.0))
+    grid.add_generator(alone, vg.Generator(name='G2', r1=0.0, x1=0.5))
+    add_iec_fault(grid, alone)
+    driver = run(grid, pf_options=vg.PowerFlowOptions(ignore_single_node_islands=ignored))
+
+    if ignored:
+        assert_not_computed(driver, 0, 'single-bus island')
+    else:
+        assert_current(driver, bus=2, event=0, un=10.0, zk=0.5j)
+
+
+@pytest.mark.parametrize('faulted', [0, 1, 2])
+def test_result_is_at_the_bus_of_the_event_behind_a_closed_switch(faulted: int) -> None:
+    """A closed switch merges two buses: each one reports its own current."""
+    grid = radial_grid()
+    behind = grid.add_bus(vg.Bus(name='Behind', Vnom=10.0))
+    grid.add_switch(vg.Switch(bus_from=grid.buses[1], bus_to=behind))
+    add_iec_fault(grid, grid.buses[faulted])
+    zk = 0.01 + 0.2j if faulted == 0 else 0.02 + 0.3j
+    assert_current(run(grid), bus=faulted, event=0, un=10.0, zk=zk)
+
+
+@pytest.mark.parametrize('mode', [ExternalGridMode.VD, ExternalGridMode.PV])
+@pytest.mark.parametrize('grid_bus_first', [True, False])
+@pytest.mark.parametrize('switch', [True, False])
+def test_external_grid(mode: ExternalGridMode, grid_bus_first: bool, switch: bool) -> None:
+    """An external grid is a source of r + jx, also when a closed switch merges its bus into another."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    near = vg.Bus(name='Near', Vnom=10.0)
+    feeder = vg.Bus(name='Feeder', Vnom=10.0, is_slack=True)
+    for bus in ((feeder, near) if grid_bus_first else (near, feeder)):
+        grid.add_bus(bus)
+    far = grid.add_bus(vg.Bus(name='Far', Vnom=10.0))
+    grid.add_external_grid(feeder, vg.ExternalGrid(name='Q', mode=mode, r=0.02, x=0.2, b=0.3))
+    if switch:
+        grid.add_switch(vg.Switch(bus_from=feeder, bus_to=near))
+        z_link = 0j
+    else:
+        grid.add_line(vg.Line(bus_from=feeder, bus_to=near, r=0.0, x=0.05))
+        z_link = 0.05j
+    grid.add_line(vg.Line(bus_from=near, bus_to=far, r=0.01, x=0.1))
+    add_iec_fault(grid, far)
+    assert_current(run(grid), bus=2, event=0, un=10.0, zk=0.03 + 0.3j + z_link)
+
+
+def test_vsc_island_is_computed_on_its_ac_side() -> None:
+    """The DC side has no short-circuit source: it must not make the AC side unsolvable."""
+    grid = radial_grid()
+    dc1 = grid.add_bus(vg.Bus(name='DC1', Vnom=10.0, is_dc=True))
+    dc2 = grid.add_bus(vg.Bus(name='DC2', Vnom=10.0, is_dc=True))
+    grid.add_dc_line(vg.DcLine(bus_from=dc1, bus_to=dc2, r=0.01))
+    grid.add_vsc(vg.VSC(bus_from=dc1, bus_to=grid.buses[1], name='VSC1'))
+    add_iec_fault(grid, grid.buses[1])
+    add_iec_fault(grid, dc1)
+    driver = run(grid)
+
+    assert_current(driver, bus=1, event=0, un=10.0, zk=0.02 + 0.3j)
+    assert_not_computed(driver, 1, 'DC bus')
+    assert [entry.device for entry in driver.logger.entries if 'source not included' in entry.msg] == ['VSC1']
+
+
+def test_left_out_sources_are_named_once() -> None:
+    """Sources the method does not model yet are named, once per run, only if connected to a computed fault."""
+    grid = radial_grid()
+    source, target = grid.buses
+    other = grid.add_bus(vg.Bus(name='Other', Vnom=10.0))
+    grid.add_generator(other, vg.Generator(name='G other', r1=0.0, x1=0.5))
+    grid.add_static_generator(target, vg.StaticGenerator(name='PV1', P=5.0))
+    grid.add_static_generator(target, vg.StaticGenerator(name='PV off', P=5.0, active=False))
+    grid.add_static_generator(other, vg.StaticGenerator(name='PV other', P=5.0))
+    grid.add_generator(target, vg.Generator(name='PV2', is_static_generator=True))
+    grid.add_external_grid(target, vg.ExternalGrid(name='Boundary', mode=ExternalGridMode.PQ, P=1.0))
+    grid.add_hvdc(vg.HvdcLine(bus_from=source, bus_to=other, name='HVDC1'))
+    add_iec_fault(grid, source)
+    add_iec_fault(grid, target)
+    driver = run(grid)
+
+    assert_current(driver, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
+    named = [entry.device for entry in driver.logger.entries if 'source not included' in entry.msg]
+    assert sorted(named) == ['Boundary', 'HVDC1', 'PV1', 'PV2']
+    assert sum('correction factors' in msg for msg in messages(driver, LogSeverity.Warning)) == 1
+
+
+@pytest.mark.parametrize('temperature,warned', [(20.0, False), (75.0, True)])
+def test_line_temperature_is_warned(temperature: float, warned: bool) -> None:
+    """7.1.2 f) asks for the resistance of lines at 20 °C."""
+    grid = radial_grid(temp_oper=temperature)
+    add_iec_fault(grid, grid.buses[1])
+    driver = run(grid, pf_options=vg.PowerFlowOptions(apply_temperature_correction=True))
+    assert any('20 °C' in msg for msg in messages(driver, LogSeverity.Warning)) == warned
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Not computed: a reason in the logger, no exception, and the other events still calculated
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('fault_type,phases', [(FaultType.LG, PhasesShortCircuit.a),
+                                               (FaultType.LL, PhasesShortCircuit.bc),
+                                               (FaultType.LLG, PhasesShortCircuit.bc)])
+def test_unbalanced_faults_are_not_computed(fault_type: FaultType, phases: PhasesShortCircuit) -> None:
+    """Only three-phase faults are available, and the next event is still calculated."""
+    grid = radial_grid()
+    add_iec_fault(grid, grid.buses[1], fault_type=fault_type, phases=phases)
+    add_iec_fault(grid, grid.buses[1], fault_type=FaultType.LLL)
+    driver = run(grid)
+    assert_not_computed(driver, 0, 'unbalanced short circuits not supported yet')
+    assert_current(driver, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
+
+
+def test_minimum_case_is_not_computed() -> None:
+    """The minimum case also needs the line temperature of 7.1.2, which is not available."""
+    grid = radial_grid()
+    add_iec_fault(grid, grid.buses[1])
+    driver = run(grid, options=vg.ShortCircuitOptions(iec_case=Iec60909Case.min))
+    assert_not_computed(driver, 0, 'minimum short-circuit currents not supported yet')
+
+
+def test_fault_impedance_is_not_computed() -> None:
+    """The impedance of the event is not ignored in silence."""
+    grid = radial_grid()
+    add_iec_fault(grid, grid.buses[1], r_fault=0.1)
+    assert_not_computed(run(grid), 0, 'fault impedance not supported yet')
+
+
+@pytest.mark.parametrize('v_nom', [0.0, 0.05])
+def test_nominal_voltage_without_factor_is_not_computed(v_nom: float) -> None:
+    """Table 1 starts at 100 V."""
+    grid = radial_grid()
+    low = grid.add_bus(vg.Bus(name='Low', Vnom=v_nom))
+    grid.add_line(vg.Line(bus_from=grid.buses[1], bus_to=low, r=0.0, x=0.1))
+    add_iec_fault(grid, low)
+    assert_not_computed(run(grid), 0, 'no voltage factor')
+
+
+def test_bus_out_of_service_is_not_computed() -> None:
+    """A bus out of service belongs to no island."""
+    grid = radial_grid()
+    grid.buses[1].active = False
+    add_iec_fault(grid, grid.buses[1])
+    assert_not_computed(run(grid), 0, 'out of service')
+
+
+def test_part_of_the_network_without_source_is_not_computed() -> None:
+    """The source is behind an open line."""
+    grid = radial_grid(active=False)
+    end = grid.add_bus(vg.Bus(name='End', Vnom=10.0))
+    grid.add_line(vg.Line(bus_from=grid.buses[1], bus_to=end, r=0.01, x=0.1))
+    add_iec_fault(grid, end)
+    add_iec_fault(grid, grid.buses[0])
+    driver = run(grid)
+    assert_not_computed(driver, 0, 'no short-circuit source')
+    assert_current(driver, bus=0, event=1, un=10.0, zk=0.01 + 0.2j)
+
+
+@pytest.mark.parametrize('source', ['generator', 'battery', 'external grid'])
+def test_source_without_impedance_is_not_computed(source: str) -> None:
+    """Leaving such a source out would give a low current, so the fault is not computed."""
+    grid = radial_grid()
+    if source == 'generator':
+        grid.add_generator(grid.buses[1], vg.Generator(name='Ideal'))
+    elif source == 'battery':
+        grid.add_battery(grid.buses[1], vg.Battery(name='Ideal'))
+    else:
+        grid.add_external_grid(grid.buses[1], vg.ExternalGrid(name='Ideal', mode=ExternalGridMode.VD))
+    add_iec_fault(grid, grid.buses[0])
+    driver = run(grid)
+    assert_not_computed(driver, 0, 'sources without short-circuit impedance')
+    assert any(entry.value == 'Ideal' for entry in driver.logger.entries)
+
+
+@pytest.mark.parametrize('x,computed', [(0.0, True), (1e-20, False), (1e-12, False), (1e-9, True)])
+def test_branch_without_impedance(x: float, computed: bool) -> None:
+    """
+    VeraGrid merges the buses of a branch of exactly 0 p.u. Next to a smaller impedance than 1e-10 p.u., the
+    other admittances are lost in double precision: that fault is not computed.
+    """
+    grid = radial_grid()
+    end = grid.add_bus(vg.Bus(name='End', Vnom=10.0))
+    grid.add_line(vg.Line(bus_from=grid.buses[1], bus_to=end, name='Zero', r=0.0, x=x))
+    add_iec_fault(grid, end)
+    driver = run(grid)
+    if computed:
+        assert_current(driver, bus=2, event=0, un=10.0, zk=0.02 + 0.3j)
+    else:
+        assert_not_computed(driver, 0, 'branches without impedance')
+
+
+def test_methods_can_be_mixed_in_one_run() -> None:
+    """The IEC 60909 event does not change the result of a sequences event of the same run."""
+    grid = radial_grid()
+    options = vg.PowerFlowOptions()
+    pf = vg.power_flow(grid, options)
+    sequences = vg.ShortCircuitEvent(device=grid.buses[1], method=MethodShortCircuit.sequences)
+    grid.add_short_circuit_event(sequences)
+    alone = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None)
+    alone.run()
+
+    add_iec_fault(grid, grid.buses[1])
+    mixed = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None)
+    mixed.run()
+
+    assert_current(mixed, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
+    for name in ('ICurrent', 'SCpower', 'voltage1', 'Sf1', 'If1'):
+        np.testing.assert_array_equal(getattr(mixed.results, name)[:, 0], getattr(alone.results, name)[:, 0])

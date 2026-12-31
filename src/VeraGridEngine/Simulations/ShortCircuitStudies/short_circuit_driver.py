@@ -18,6 +18,9 @@ from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circu
     short_circuit_unbalanced,
     calc_short_circuit_seq_with_vsc, )
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_3p import short_circuit_abc
+from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import (
+    short_circuit_iec60909,
+    log_iec60909_scope)
 from VeraGridEngine.Simulations.ShortCircuitStudies.short_circuit_results import ShortCircuitResults
 from VeraGridEngine.DataStructures.numerical_circuit import NumericalCircuit
 from VeraGridEngine.Devices import Line, Bus
@@ -506,19 +509,22 @@ class ShortCircuitDriver(SimulationDriverTemplate):
         else:
             pass
 
+        # IEC 60909 needs no power flow, so its options may be missing
+        pf_options: PowerFlowOptions = self.pf_options if self.pf_options is not None else PowerFlowOptions()
+
         # Compile the grid
         if self.numerical_circuit is None:
             nc = compile_numerical_circuit_at(
             circuit=grid,
             scn_idx=0,
             t_idx=None,
-            apply_temperature=self.pf_options.apply_temperature_correction,
-            branch_tolerance_mode=self.pf_options.branch_impedance_tolerance_mode,
+            apply_temperature=pf_options.apply_temperature_correction,
+            branch_tolerance_mode=pf_options.branch_impedance_tolerance_mode,
             opf_results=self.opf_results,
-            use_stored_guess=self.pf_options.use_stored_guess,
-            control_taps_modules=self.pf_options.control_taps_modules,
-            control_taps_phase=self.pf_options.control_taps_phase,
-            control_remote_voltage=self.pf_options.control_remote_voltage,
+            use_stored_guess=pf_options.use_stored_guess,
+            control_taps_modules=pf_options.control_taps_modules,
+            control_taps_phase=pf_options.control_taps_phase,
+            control_remote_voltage=pf_options.control_remote_voltage,
             logger=self.logger,
             fill_three_phase=True,
             )
@@ -526,7 +532,7 @@ class ShortCircuitDriver(SimulationDriverTemplate):
             nc = self.numerical_circuit.copy()
 
         calculation_inputs = nc.split_into_islands(
-            ignore_single_node_islands=self.pf_options.ignore_single_node_islands
+            ignore_single_node_islands=pf_options.ignore_single_node_islands
         )
 
         results = ShortCircuitResults(
@@ -559,6 +565,10 @@ class ShortCircuitDriver(SimulationDriverTemplate):
             pass
 
         bus_dict = grid.get_bus_index_dict()
+
+        # IEC 60909: external grids by idtag, and the sources left out of the calculated currents
+        external_grids = {elm.idtag: elm for elm in grid.get_external_grids()}
+        iec_left_out: dict[str, tuple[str, str]] = dict()
 
         for k_sc, sc_definition in ((index, event) for index, event in enumerate(grid.short_circuit_event)
                                     if self.fault_indices is None or index in self.fault_indices):
@@ -655,7 +665,7 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                             Pfn_vsc_pf=self.pf_results.Pfn_vsc[island.converter_data.original_idx],
                                             Z_fault=Zf[island.bus_data.original_idx],
                                             fault_bus=island_bus_index,
-                                            options=self.pf_options,
+                                            options=pf_options,
                                             constz=sc_definition.constz,
                                             logger=self.logger
                                         )
@@ -707,6 +717,30 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                     else:
                                         self.logger.add_error("3ph power flow results missing")
 
+                                elif sc_definition.method == MethodShortCircuit.iec60909:
+
+                                    fault_currents = short_circuit_iec60909(
+                                        nc=island,
+                                        bus_index=island_bus_index,
+                                        fault_type=sc_definition.fault_type,
+                                        fault_impedance=sc_definition.get_fault_impedance(),
+                                        case=self.options.iec_case,
+                                        external_grids=external_grids,
+                                        hvdc_data=nc.hvdc_data,
+                                        left_out=iec_left_out,
+                                        name=sc_definition.name,
+                                        logger=self.logger
+                                    )
+
+                                    if fault_currents is not None:
+                                        # The faulted bus may have been merged into another by a closed
+                                        # switch: the result goes to the bus of the event.
+                                        results.ICurrent[bus_idx, k_sc] = fault_currents[0]
+                                        results.SCpower[bus_idx, k_sc] = fault_currents[1]
+                                        results.fault_solved[k_sc] = 1
+                                    else:
+                                        results.fault_solved[k_sc] = 0
+
                                 else:
                                     raise Exception(f"unknown short circuit method: {sc_definition.method}")
                             else:
@@ -757,6 +791,16 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                     results.lossesC[branches, k_sc] = self.pf_results3ph.losses_C[branches]
                                 else:
                                     pass
+
+                        if (sc_definition.method == MethodShortCircuit.iec60909
+                                and not any(fault_bus_idx in island.bus_data.original_idx
+                                            for island in calculation_inputs)):
+                            self.logger.add_error(
+                                msg="IEC 60909: the faulted bus is out of service or in an ignored single-bus island",
+                                device=sc_definition.name,
+                                value=sc_definition.device.name)
+                        else:
+                            pass
                 else:
                     self.logger.add_error(
                         msg="Device not found",
@@ -769,6 +813,15 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                     device=sc_definition.name
                 )
             self.report_progress2(k_sc, len(grid.short_circuit_event))
+
+        if any(event.method == MethodShortCircuit.iec60909 and results.fault_solved[k_sc] == 1
+               for k_sc, event in enumerate(grid.short_circuit_event)):
+            log_iec60909_scope(left_out=iec_left_out,
+                               lines=grid.lines,
+                               apply_temperature=pf_options.apply_temperature_correction,
+                               logger=self.logger)
+        else:
+            pass
 
         # expand voltages if there was a bus topology reduction
         if nc.topology_performed:
