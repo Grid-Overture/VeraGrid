@@ -2716,6 +2716,8 @@ class Assets:
         if branches_to_delete:
             branch_idtags = {b.idtag for b in branches_to_delete}  # all idtags to consider
 
+            self.clear_unit_transformer_links(transformer_idtags=branch_idtags)
+
             # Process contingencies in batch. Remove all at once, then check for empty groups
             contingencies_to_delete = [elm for elm in self.contingencies if elm.device_idtag in branch_idtags]
             if contingencies_to_delete:
@@ -8946,6 +8948,22 @@ class Assets:
 
         return np.array(lst, dtype=int)
 
+    def clear_unit_transformer_links(self, transformer_idtags: Set[str]) -> None:
+        """
+        Empty the unit transformer of the generators and batteries that point to deleted transformers
+
+        The idtags are compared because, after merging circuits, a link may hold another instance of the transformer.
+
+        :param transformer_idtags: idtags of the deleted transformers
+        :return: None
+        """
+        for lst in (self._generators, self._batteries):
+            for elm in lst:
+                if elm.unit_transformer is not None and elm.unit_transformer.idtag in transformer_idtags:
+                    elm.unit_transformer = None
+                else:
+                    pass
+
     def delete_groupings_with_object(self, obj: BRANCH_TYPES, delete_groups: bool = True):
         """
         Delete the dependencies that may come with a branch
@@ -8953,6 +8971,11 @@ class Assets:
         :param delete_groups: delete_with_dialogue empty groups too?
         :return:
         """
+        if isinstance(obj, dev.Transformer2W):
+            self.clear_unit_transformer_links(transformer_idtags={obj.idtag})
+        else:
+            pass
+
         for elm in self.contingencies:
             if elm.device_idtag == obj.idtag:
                 self.delete_contingency(elm, del_group=delete_groups)
@@ -10925,6 +10948,7 @@ class Assets:
                 DeviceType.MarketUnitDevice: self.market_units,
                 DeviceType.FacilityDevice: self.facilities,
                 DeviceType.BusDevice: self.buses,
+                DeviceType.Transformer2WDevice: self.transformers2w,
                 DeviceType.RmsModelTemplateDevice: self.get_rms_models_by_device_type(elm_type),
                 DeviceType.EmtModelTemplateDevice: self.get_emt_models_by_device_type(elm_type),
             }
@@ -10940,6 +10964,7 @@ class Assets:
                 DeviceType.MarketUnitDevice: self.market_units,
                 DeviceType.FacilityDevice: self.facilities,
                 DeviceType.BusDevice: self.buses,
+                DeviceType.Transformer2WDevice: self.transformers2w,
                 DeviceType.RmsModelTemplateDevice: self.get_rms_models_by_device_type(elm_type),
                 DeviceType.EmtModelTemplateDevice: self.get_emt_models_by_device_type(elm_type),
             }
