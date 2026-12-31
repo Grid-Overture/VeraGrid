@@ -429,6 +429,10 @@ bus of the event. Branch currents and voltages are not calculated.
   neglected, and the taps are in their main position. The resistance of lines is
   taken at 20 °C from their `alpha` and `temp_base`, whatever the temperature
   option of the power flow.
+- **Voltage factor:** $c_{max}$ is 1.10 from 100 V up; below it, the fault is not
+  calculated. At low voltage it is the factor for a tolerance of ±10 %. Above
+  420 kV the 2016 edition defines none, so the factor of the 2001 edition is used
+  and the logger warns about it.
 - **Not supported yet:** the correction factors $K_G$, $K_T$ and $K_S$, the
   minimum case (`iec_case=Iec60909Case.min`), unbalanced faults and fault
   impedances.

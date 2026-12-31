@@ -56,8 +56,9 @@ def get_voltage_factor(v_nom: float, case: Iec60909Case) -> float | None:
     Interpretation: low-voltage systems take the factors of the ±10 % tolerance, 1.10 and 0.90.
 
     Interpretation: Table 1 adds that "For nominal system voltages related to Um > 420 kV, the voltage
-    factors c are not defined in this standard." VeraGrid has no Um, so Un > 420 kV is taken as that case,
-    and it uses 1.10 and 1.00, the factors of the row "> 230 kV". The caller warns about it.
+    factors c are not defined in this standard." VeraGrid has no Um, so Un > 420 kV is taken as that case.
+    It uses 1.10 and 1.00, from the 2001 edition (IEC 60909-0:2001), whose Table 1 gives cmax 1,10 and
+    cmin 1,00 in the row "High voltage >35 kV", with no upper limit. The caller warns about it.
 
     :param v_nom: Nominal system voltage Un (kV)
     :param case: Maximum or minimum short-circuit currents
@@ -72,7 +73,7 @@ def get_voltage_factor(v_nom: float, case: Iec60909Case) -> float | None:
     elif v_nom <= MAX_DEFINED_VNOM:
         return 1.10 if is_max else 1.00
     else:
-        # not defined by the 2016 edition: see the second interpretation
+        # not defined by the 2016 edition: the factors of the 2001 edition, see the second interpretation
         return 1.10 if is_max else 1.00
 
 
