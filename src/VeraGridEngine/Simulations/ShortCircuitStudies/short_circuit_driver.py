@@ -9,7 +9,7 @@ import numpy as np
 
 from VeraGridEngine.basic_structures import Logger
 from VeraGridEngine.Devices.multi_circuit import MultiCircuit
-from VeraGridEngine.basic_structures import CxVec, Vec, IntVec
+from VeraGridEngine.basic_structures import BoolVec, CxVec, Vec, IntVec
 from VeraGridEngine.Simulations.PowerFlow.power_flow_driver import PowerFlowResults, PowerFlowOptions
 from VeraGridEngine.Simulations.PowerFlow3ph.power_flow_driver_3ph import PowerFlowResults3Ph
 from VeraGridEngine.Simulations.OPF.opf_results import OptimalPowerFlowResults
@@ -20,6 +20,7 @@ from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circu
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_3p import short_circuit_abc
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import (
     MAX_CASE_TEMPERATURE,
+    find_lost_ratios,
     get_iec60909_resistances,
     log_iec60909_scope,
     short_circuit_iec60909)
@@ -533,6 +534,21 @@ class ShortCircuitDriver(SimulationDriverTemplate):
         else:
             nc = self.numerical_circuit.copy()
 
+        # IEC 60909: line resistances of the maximum case, and the ratios lost when the split merges buses
+        iec_resistance: Vec = nc.passive_branch_data.R
+        iec_lost_ratios: BoolVec = np.zeros(nc.nbr, dtype=bool)
+        if any(event.method == MethodShortCircuit.iec60909 for index, event in enumerate(grid.short_circuit_event)
+               if self.fault_indices is None or index in self.fault_indices):
+            # A new array: the other methods keep the compiled resistances.
+            iec_resistance = get_iec60909_resistances(nc=nc,
+                                                      lines=grid.lines,
+                                                      temperature=MAX_CASE_TEMPERATURE,
+                                                      tolerance_mode=pf_options.branch_impedance_tolerance_mode,
+                                                      logger=self.logger)
+            iec_lost_ratios = find_lost_ratios(nc=nc, resistance=iec_resistance, logger=self.logger)
+        else:
+            pass
+
         calculation_inputs = nc.split_into_islands(
             ignore_single_node_islands=pf_options.ignore_single_node_islands
         )
@@ -571,17 +587,6 @@ class ShortCircuitDriver(SimulationDriverTemplate):
         # IEC 60909: external grids by idtag, and the sources left out of the calculated currents
         external_grids = {elm.idtag: elm for elm in grid.get_external_grids()}
         iec_left_out: dict[str, tuple[str, str]] = dict()
-        iec_resistance: Vec = nc.passive_branch_data.R
-        if any(event.method == MethodShortCircuit.iec60909 for index, event in enumerate(grid.short_circuit_event)
-               if self.fault_indices is None or index in self.fault_indices):
-            # A new array: the other methods keep the compiled resistances.
-            iec_resistance = get_iec60909_resistances(nc=nc,
-                                                      lines=grid.lines,
-                                                      temperature=MAX_CASE_TEMPERATURE,
-                                                      tolerance_mode=pf_options.branch_impedance_tolerance_mode,
-                                                      logger=self.logger)
-        else:
-            pass
 
         for k_sc, sc_definition in ((index, event) for index, event in enumerate(grid.short_circuit_event)
                                     if self.fault_indices is None or index in self.fault_indices):
@@ -738,6 +743,7 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                         bus_index=island_bus_index,
                                         circuit_nc=nc,
                                         circuit_bus_index=bus_idx,
+                                        lost_ratios=iec_lost_ratios,
                                         fault_type=sc_definition.fault_type,
                                         fault_impedance=sc_definition.get_fault_impedance(),
                                         case=self.options.iec_case,

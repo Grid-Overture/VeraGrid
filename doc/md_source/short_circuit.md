@@ -439,9 +439,19 @@ bus of the event. Branch currents and voltages are not calculated.
   impedances.
 
 A fault that cannot be calculated has `fault_solved` equal to 0, and the logger
-gives the reason: for instance, a source without a short-circuit impedance, or a
-closed switch or a transformer of 0 p.u. whose ratio is not that of the nominal
-voltages of its buses.
+gives the reason: for instance, a source without a short-circuit impedance.
+
+VeraGrid merges the buses of closed switches and of branches of 0 p.u., which
+loses the ratio and the phase shift of the branch. A fault connected to them is
+not calculated, and the logger names the branch, in these cases:
+
+- a merged branch whose ratio is not that of the nominal voltages of its buses,
+  such as a closed switch between buses of 10 and 11 kV;
+- a merged transformer with a phase shift (a vector group with a clock number
+  other than 0) in a loop;
+- a branch with such a ratio or phase shift in parallel with a merged one.
+
+An impedance in the merged branch, for instance 1e-6 p.u., avoids it.
 
 ### Single Line-to-Ground Fault (SLG)
 

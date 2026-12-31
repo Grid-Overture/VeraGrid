@@ -490,7 +490,7 @@ def test_transformer_without_impedance(v_low: float, hv: float, lv: float, compu
     for event, (bus, z_pu) in enumerate([(source, 0.01 + 0.2j), (near, 0.02 + 0.3j),
                                          (behind, 0.02 + 0.3j), (far, 0.03 + 0.4j)]):
         if not computed:
-            assert_not_computed(driver, event, 'ratio is not that of the nominal voltages')
+            assert_not_computed(driver, event, 'ratio or phase shift is lost')
             assert any(entry.value == 'T0' for entry in driver.logger.entries)
         elif bus.Vnom < 0.1:
             assert_not_computed(driver, event, 'no voltage factor')
@@ -510,8 +510,8 @@ def test_switch_between_different_nominal_voltages(active: bool, reverse: bool) 
     driver = run(grid)
 
     if active:
-        assert_not_computed(driver, 1, 'ratio is not that of the nominal voltages')
-        assert_not_computed(driver, 2, 'ratio is not that of the nominal voltages')
+        assert_not_computed(driver, 1, 'ratio or phase shift is lost')
+        assert_not_computed(driver, 2, 'ratio or phase shift is lost')
     else:
         assert_current(driver, bus=grid.buses.index(near), event=1, un=10.0, zk=0.02 + 0.3j)
         assert_not_computed(driver, 2, 'no short-circuit source')
@@ -527,6 +527,107 @@ def test_voltage_warning_is_that_of_the_faulted_bus(reverse: bool) -> None:
     driver = run(merged_grid(link, source, near, behind, far, reverse))
     warned = [entry.device for entry in driver.logger.entries if '420 kV' in entry.msg]
     assert sorted(warned) == ['SC Near', 'SC Source']
+
+
+def transformer(bus_from: vg.Bus, bus_to: vg.Bus, name: str, x: float, clock: int = 0,
+                hv: float = 110.0, lv: float = 20.0) -> vg.Transformer2W:
+    """Transformer of j·x p.u. with a clock number."""
+    elm = vg.Transformer2W(bus_from=bus_from, bus_to=bus_to, name=name, HV=hv, LV=lv, nominal_power=SBASE,
+                           r=0.0, x=x)
+    elm.vector_group_number = clock
+    return elm
+
+
+def assert_lost(driver: vg.ShortCircuitDriver, names: str) -> None:
+    """Check that no fault is computed, and that the logger names the branches."""
+    for event in range(len(driver.results.fault_solved)):
+        assert_not_computed(driver, event, 'ratio or phase shift is lost')
+    assert {entry.value for entry in driver.logger.entries if 'is lost' in entry.msg} == {names}
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('clock', [0, 5, 11])
+@pytest.mark.parametrize('loop', [False, True])
+def test_phase_shift_of_a_merged_transformer(loop: bool, clock: int, reverse: bool) -> None:
+    """
+    Two transformers of the same vector group from A, of 0 p.u. to B and of 0.1 p.u. to C, with or without a
+    line B-C. The merge loses the phase shift of the first: it matters only if the line closes the loop.
+    """
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    a = vg.Bus(name='A', Vnom=110.0, is_slack=True)
+    b, c = vg.Bus(name='B', Vnom=20.0), vg.Bus(name='C', Vnom=20.0)
+    for bus in ((c, b, a) if reverse else (a, b, c)):
+        grid.add_bus(bus)
+    grid.add_generator(a, vg.Generator(name='G', r1=0.0, x1=0.1))
+    grid.add_transformer2w(transformer(a, b, 'T0', x=0.0, clock=clock))
+    grid.add_transformer2w(transformer(a, c, 'T1', x=0.1, clock=clock))
+    if loop:
+        grid.add_line(vg.Line(bus_from=b, bus_to=c, r=0.0, x=0.1))
+    for bus in (a, b, c):
+        add_iec_fault(grid, bus)
+    driver = run(grid)
+
+    if loop and clock != 0:
+        assert_lost(driver, 'T0')
+    else:
+        for event, (bus, z_pu) in enumerate([(a, 0.1j), (b, 0.1j), (c, 0.15j if loop else 0.2j)]):
+            assert_current(driver, bus=grid.buses.index(bus), event=event, un=bus.Vnom,
+                           zk=z_pu * bus.Vnom ** 2 / SBASE)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('beside,x,clock,lv,lost', [
+    ('switch', 0.0, 0, 20.0, None), ('switch', 0.0, 5, 20.0, 'T'), ('switch', 0.0, 0, 21.0, 'T'),
+    ('switch', 0.1, 0, 20.0, None), ('switch', 0.1, 5, 20.0, 'T'), ('switch', 0.1, 0, 21.0, 'T'),
+    ('transformer', 0.0, 0, 20.0, None), ('transformer', 0.1, 0, 20.0, None),
+    ('transformer', 0.1, 5, 20.0, 'T'), ('transformer', 0.1, 0, 21.0, 'T'),
+])
+def test_transformer_beside_a_merged_branch(beside: str, x: float, clock: int, lv: float, lost: str | None,
+                                            reverse: bool) -> None:
+    """
+    A 20/20 kV transformer in parallel with a closed switch or with another one of 0 p.u. and clock number 0.
+    VeraGrid drops it, with or without impedance: that is right only if it has no ratio and no phase shift.
+    """
+    source, near = vg.Bus(name='Source', Vnom=20.0, is_slack=True), vg.Bus(name='Near', Vnom=20.0)
+    behind, far = vg.Bus(name='Behind', Vnom=20.0), vg.Bus(name='Far', Vnom=20.0)
+    link = (vg.Switch(bus_from=near, bus_to=behind, name='S') if beside == 'switch'
+            else transformer(near, behind, 'T0', x=0.0, hv=20.0))
+    grid = merged_grid(link, source, near, behind, far, reverse)
+    grid.add_transformer2w(transformer(near, behind, 'T', x=x, clock=clock, hv=20.0, lv=lv))
+    driver = run(grid)
+
+    if lost is not None:
+        assert_lost(driver, lost)
+    else:
+        for event, (bus, z_pu) in enumerate([(source, 0.01 + 0.2j), (near, 0.02 + 0.3j),
+                                             (behind, 0.02 + 0.3j), (far, 0.03 + 0.4j)]):
+            assert_current(driver, bus=grid.buses.index(bus), event=event, un=20.0, zk=z_pu * 20.0 ** 2 / SBASE)
+
+
+def test_lost_ratio_affects_only_the_faults_connected_to_it() -> None:
+    """An inactive branch loses nothing, and another part of the network is still computed."""
+    grid = radial_grid()
+    b1 = grid.add_bus(vg.Bus(name='B1', Vnom=10.0))
+    b2 = grid.add_bus(vg.Bus(name='B2', Vnom=11.0))
+    grid.add_generator(b1, vg.Generator(name='G2', r1=0.0, x1=0.5))
+    grid.add_switch(vg.Switch(bus_from=b1, bus_to=b2, name='S'))
+    grid.add_switch(vg.Switch(bus_from=grid.buses[1], bus_to=b2, name='Open', active=False))
+    add_iec_fault(grid, grid.buses[1])
+    add_iec_fault(grid, b1)
+    driver = run(grid)
+    assert_current(driver, bus=1, event=0, un=10.0, zk=0.02 + 0.3j)
+    assert_not_computed(driver, 1, 'ratio or phase shift is lost')
+
+
+def test_neglected_impedance_of_a_reducible_branch_is_named() -> None:
+    """VeraGrid merges a branch declared reducible although it has an impedance."""
+    grid = radial_grid()
+    end = grid.add_bus(vg.Bus(name='End', Vnom=10.0))
+    grid.add_switch(vg.Switch(bus_from=grid.buses[1], bus_to=end, name='S', r=0.0, x=0.05))
+    add_iec_fault(grid, end)
+    driver = run(grid)
+    assert_current(driver, bus=2, event=0, un=10.0, zk=0.02 + 0.3j)
+    assert [entry.device for entry in driver.logger.entries if 'impedance neglected' in entry.msg] == ['S']
 
 
 def test_methods_can_be_mixed_in_one_run() -> None:

@@ -166,21 +166,56 @@ def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc
     ).Ybus
 
 
-def get_lost_ratios(branches: PassiveBranchData, buses: IntVec) -> StrVec:
+def find_lost_ratios(nc: NumericalCircuit, resistance: Vec, logger: Logger) -> BoolVec:
     """
-    Merged branches whose transformation ratio is lost.
+    Branches whose ratio or phase shift is lost when VeraGrid merges buses, making the currents wrong.
 
-    VeraGrid merges the buses of a closed switch and of a branch of exactly 0 p.u., and gives them one voltage
-    in per unit. That is right only if the ratio of the branch is that of the nominal voltages of its buses:
-    otherwise its virtual taps differ, and the impedances seen through it would be wrong.
+    VeraGrid gives one voltage in per unit to the buses of a reducible branch: a closed switch, a branch of
+    exactly 0 p.u. or one declared so. In the positive sequence, with the taps in main position and no shunt
+    admittances, such a branch only imposes V_f / vtap_f = V_t / vtap_t · exp(jθ), where θ is the phase shift of
+    its vector group. The merge is right if both sides of that equation have the same factors. Otherwise:
 
-    :param branches: Branches of the whole circuit, after merging the buses
-    :param buses: Buses connected to the faulted bus (indices of the whole circuit)
-    :return: Names of the branches
+    - A ratio of the virtual taps other than 1 is always lost: it scales the impedances seen through it.
+    - A phase shift is lost only in a loop. Without one, it rotates every voltage of one side alike, which
+      changes no impedance.
+    - A branch that is not reducible, but has both ends in the same merged bus, is dropped: it has no current
+      only without ratio and phase shift.
+
+    The impedance of a branch declared reducible is neglected as VeraGrid does, with a warning.
+
+    :param nc: NumericalCircuit of the whole circuit, before merging buses. In one already merged, the loops
+               are not known, so every phase shift of a merged branch counts as lost.
+    :param resistance: Series resistance of the branches (p.u.)
+    :param logger: Logger
+    :return: Mask of the branches of the circuit
     """
-    merged: BoolVec = branches.active.astype(bool) & branches.reducible.astype(bool) & (branches.F == branches.T)
+    branches: PassiveBranchData = nc.passive_branch_data
+    bus_active: BoolVec = nc.bus_data.active.astype(bool)
+    active: BoolVec = branches.active.astype(bool) & bus_active[branches.F] & bus_active[branches.T]
+    merged: BoolVec = active & branches.reducible.astype(bool)
+
+    def joined(mask: BoolVec) -> BoolVec:
+        """Branches whose two buses are joined by the branches of the mask."""
+        links = sp.coo_matrix((np.ones(np.count_nonzero(mask)), (branches.F[mask], branches.T[mask])),
+                              shape=(nc.nbus, nc.nbus))
+        _, labels = connected_components(links, directed=False)
+        return labels[branches.F] == labels[branches.T]
+
     has_ratio: BoolVec = ~np.isclose(branches.virtual_tap_f, branches.virtual_tap_t, rtol=1e-9, atol=0.0)
-    return branches.names[merged & has_ratio & np.isin(branches.F, buses)]
+    has_shift: BoolVec = branches.vector_group_number % 12 != 0
+    dropped: BoolVec = active & ~merged & joined(merged)
+    lost: BoolVec = (merged & has_ratio) | (dropped & (has_ratio | has_shift))
+
+    for k in np.flatnonzero(merged & has_shift & ~lost):
+        others: BoolVec = active.copy()
+        others[k] = False
+        lost[k] = joined(others)[k]
+
+    for k in np.flatnonzero(merged & (np.abs(resistance + 1j * branches.X) >= MIN_BRANCH_IMPEDANCE)):
+        logger.add_warning(msg="IEC 60909: impedance neglected, the branch is declared reducible",
+                           device=branches.names[k], value=complex(resistance[k], branches.X[k]))
+
+    return lost
 
 
 class Iec60909Sources:
@@ -309,6 +344,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
                            bus_index: int,
                            circuit_nc: NumericalCircuit,
                            circuit_bus_index: int,
+                           lost_ratios: BoolVec,
                            fault_type: FaultType,
                            fault_impedance: complex,
                            case: Iec60909Case,
@@ -340,6 +376,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     :param bus_index: Faulted bus index in the island: the bus that represents the merged ones
     :param circuit_nc: NumericalCircuit of the whole circuit, already split into islands
     :param circuit_bus_index: Index of the bus of the event in the whole circuit
+    :param lost_ratios: Branches of the whole circuit whose ratio or phase shift was lost merging buses
     :param fault_type: FaultType
     :param fault_impedance: Fault impedance of the event (p.u.)
     :param case: Maximum or minimum short-circuit currents
@@ -365,7 +402,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
         logger.add_error(msg="IEC 60909: fault impedance not supported yet",
                          device=name, value=fault_impedance, expected_value=0j)
         return None
-    elif nc.bus_data.is_dc[bus_index]:
+    elif nc.bus_data.is_dc[bus_index] or circuit_nc.bus_data.is_dc[circuit_bus_index]:
         logger.add_error(msg="IEC 60909: the faulted bus is a DC bus",
                          device=name, value=bus_name, expected_value="AC bus")
         return None
@@ -391,13 +428,13 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     else:
         pass
 
-    lost_ratios: StrVec = get_lost_ratios(branches=circuit_nc.passive_branch_data,
-                                          buses=nc.bus_data.original_idx[connected])
-    if len(lost_ratios) > 0:
-        logger.add_error(msg="IEC 60909: branches without impedance whose ratio is not that of the nominal "
-                             "voltages of their buses",
-                         device=name, value=", ".join(lost_ratios),
-                         expected_value="Impedance, or the ratio of the nominal voltages")
+    circuit_branches = circuit_nc.passive_branch_data
+    lost_branches: StrVec = circuit_branches.names[
+        lost_ratios & np.isin(circuit_branches.F, nc.bus_data.original_idx[connected])]
+    if len(lost_branches) > 0:
+        logger.add_error(msg="IEC 60909: branches whose ratio or phase shift is lost merging their buses",
+                         device=name, value=", ".join(lost_branches),
+                         expected_value="Impedance in the branches of 0 p.u. and the closed switches that merge them")
         return None
     else:
         pass
