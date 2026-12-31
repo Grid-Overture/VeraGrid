@@ -34,7 +34,7 @@ from VeraGridEngine.Devices.types import ALL_DEV_TYPES, INJECTION_DEVICE_TYPES, 
 from VeraGridEngine.basic_structures import Logger
 from VeraGridEngine.Topology.topology import find_different_states
 from VeraGridEngine.enumerations import (DeviceType, ActionType, SubObjectType, ConverterControlType, ExternalGridMode,
-                                         BusGraphicType, IslandReferencePolicy, VarPowerFlowReferenceType)
+                                         BusGraphicType, IslandReferencePolicy, VarPowerFlowReferenceType, PrpCat)
 from VeraGridEngine.Utils.Symbolic.block import Block
 from VeraGridEngine.Utils.Symbolic.symbolic_io import compare_blocks
 
@@ -639,6 +639,35 @@ def copy_converter_common_data(source: BranchParent, target: BranchParent) -> No
     target.Cost_prof = source.Cost_prof
 
 
+# Short-circuit properties that a generator loses when it is converted. Every other one is carried, those declared
+# later included, without listing them anywhere.
+SHORT_CIRCUIT_DATA_NOT_CARRIED: Tuple[str, ...] = (
+    'phA', 'phB', 'phC', 'Xs', 'Xm', 'Rr', 'Xr', 'is_static_generator',
+)
+
+
+def copy_short_circuit_data(source: dev.Generator, target: dev.Generator) -> None:
+    """
+    Preserve the short-circuit data when changing the type of a generator.
+
+    The data are the declared properties of the short-circuit category, except SHORT_CIRCUIT_DATA_NOT_CARRIED.
+
+    :param source: Existing generator.
+    :param target: Replacement device, which declares the properties of the generator.
+    :return: None.
+    """
+    for prop_name, prop in source.registered_properties.items():
+        if PrpCat.SC in prop.category and prop_name not in SHORT_CIRCUIT_DATA_NOT_CARRIED:
+            setattr(target, prop_name, getattr(source, prop_name))
+
+            if prop.has_profile():
+                setattr(target, prop.profile_name, getattr(source, prop.profile_name))
+            else:
+                pass
+        else:
+            pass
+
+
 class MultiCircuit(Assets):
     """
     The concept of circuit should be easy enough to understand. It represents a set of
@@ -1087,6 +1116,8 @@ class MultiCircuit(Assets):
         batt.Vset_prof = gen.Vset_prof
         batt.enabled_dispatch_prof = gen.enabled_dispatch_prof
         batt.must_run_prof = gen.must_run_prof
+
+        copy_short_circuit_data(source=gen, target=batt)
 
         # add device to the circuit
         self.add_battery(bus=gen.bus, api_obj=batt)
