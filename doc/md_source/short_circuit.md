@@ -396,6 +396,63 @@ validation**. VeraGrid uses pre-fault power-flow voltage rather than directly
 implementing the IEC 60909 equivalent-voltage procedure; the test scales the
 linear fault solution to 1.1 p.u. as in the exercise.
 
+### IEC 60909 initial short-circuit current
+
+`MethodShortCircuit.iec60909` calculates the maximum three-phase initial
+symmetrical short-circuit current $I''_k$ of IEC 60909-0:2016 at the faulted
+bus, with the equivalent voltage source $c\,U_n/\sqrt{3}$ as the only active
+voltage of the network:
+
+$$
+I''_k = \frac{c \, U_n}{\sqrt{3} \, Z_k}, \qquad S''_k = \sqrt{3} \, U_n \, I''_k
+$$
+
+It needs no power flow, so `pf_options` and `pf_results` may be `None`:
+
+```python
+grid.add_short_circuit_event(
+    gce.ShortCircuitEvent(device=grid.buses[fault_index], fault_type=gce.FaultType.LLL,
+                          method=gce.MethodShortCircuit.iec60909)
+)
+sc = gce.ShortCircuitDriver(grid, options=gce.ShortCircuitOptions(), pf_options=None,
+                            pf_results=None, pf_results3ph=None)
+sc.run()
+```
+
+`ICurrent` holds $I''_k$ in kA and `SCpower` holds $S''_k$ in MVA, both at the
+bus of the event. Branch currents and voltages are not calculated.
+
+- **Sources:** generators, batteries and synchronous compensators with their
+  $r_1 + jx_1$, and external grids in `VD` or `PV` mode with their $r + jx$.
+  Static generators, STATCOMs, VSC and HVDC links are left out, and the logger
+  names them.
+- **Network:** loads (current injections included), shunts, line capacitances and
+  magnetising admittances are neglected, and the taps are in their main position.
+  The resistance of lines is taken at 20 °C from their `alpha` and `temp_base`,
+  whatever the temperature option of the power flow.
+- **Voltage factor:** $c_{max}$ is 1.10 from 100 V up; below it, the fault is not
+  calculated. At low voltage it is the factor for a tolerance of ±10 %. Above
+  420 kV the 2016 edition defines none, so the factor of the 2001 edition is used
+  and the logger warns about it.
+- **Not supported yet:** the correction factors $K_G$, $K_T$ and $K_S$, the
+  minimum case (`iec_case=Iec60909Case.min`), unbalanced faults and fault
+  impedances.
+
+A fault that cannot be calculated has `fault_solved` equal to 0, and the logger
+gives the reason: for instance, a source without a short-circuit impedance.
+
+VeraGrid merges the buses of closed switches and of branches of 0 p.u., which
+loses the ratio and the phase shift of the branch. A fault connected to them is
+not calculated, and the logger names the branch, in these cases:
+
+- a merged branch whose ratio is not that of the nominal voltages of its buses,
+  such as a closed switch between buses of 10 and 11 kV;
+- a merged transformer with a phase shift (a vector group with a clock number
+  other than 0) in a loop;
+- a branch with such a ratio or phase shift in parallel with a merged one.
+
+An impedance in the merged branch, for instance 1e-6 p.u., avoids it.
+
 ### Single Line-to-Ground Fault (SLG)
 
 A single line-to-ground fault (SLG) occurs when one phase conductor accidentally makes contact with the ground.

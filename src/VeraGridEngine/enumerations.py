@@ -2805,6 +2805,7 @@ class MethodShortCircuit(Enum):
     sequences = 'sequences'
     sequences_vsc = 'sequences_vsc'
     phases = 'phases'
+    iec60909 = 'iec60909'
 
     def __str__(self) -> str:
         """Return the enum value as text."""
@@ -2822,6 +2823,40 @@ class MethodShortCircuit(Enum):
         """
         try:
             return MethodShortCircuit[s]
+        except KeyError:
+            return s
+
+    @classmethod
+    def list(cls):
+        """
+        :return:
+        """
+        return list(enum_item.value for enum_item in cls)
+
+
+class Iec60909Case(Enum):
+    """
+    Short-circuit currents to calculate with the IEC 60909 method
+    """
+    max = 'max'
+    min = 'min'
+
+    def __str__(self) -> str:
+        """Return the enum value as text."""
+        return str(self.value)
+
+    def __repr__(self) -> str:
+        """Return the enum value representation."""
+        return str(self)
+
+    @staticmethod
+    def argparse(s):
+        """
+        :param s:
+        :return:
+        """
+        try:
+            return Iec60909Case[s]
         except KeyError:
             return s
 
