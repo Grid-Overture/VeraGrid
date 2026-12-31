@@ -26,13 +26,17 @@ from VeraGridEngine.Devices.Injections.external_grid import ExternalGrid
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_sequences import (
     compute_admittances_seq)
 from VeraGridEngine.Utils.Sparse.sparse_solve import safe_spsolve
-from VeraGridEngine.enumerations import DeviceType, ExternalGridMode, FaultType, Iec60909Case
+from VeraGridEngine.enumerations import (BranchImpedanceMode, DeviceType, ExternalGridMode, FaultType,
+                                         Iec60909Case)
 
 # Below this value (p.u.) a source has no short-circuit impedance declared: VeraGrid's default is 1e-20.
 MIN_SOURCE_IMPEDANCE: float = 1e-12
 
 # Below this value (p.u.) a branch admittance hides the others of its buses in double precision.
 MIN_BRANCH_IMPEDANCE: float = 1e-10
+
+# Conductor temperature (°C) of the maximum short-circuit currents, 7.1.2 f)
+MAX_CASE_TEMPERATURE: float = 20.0
 
 # Nominal voltage (kV) above which the 2016 edition defines no voltage factor.
 MAX_DEFINED_VNOM: float = 420.0
@@ -72,7 +76,56 @@ def get_voltage_factor(v_nom: float, case: Iec60909Case) -> float | None:
         return 1.10 if is_max else 1.00
 
 
-def compute_iec60909_admittance(nc: NumericalCircuit) -> sp.csc_matrix:
+def get_iec60909_resistances(nc: NumericalCircuit,
+                             lines: List[Line],
+                             temperature: float,
+                             tolerance_mode: BranchImpedanceMode,
+                             logger: Logger) -> Vec:
+    """
+    Series resistances of the branches, with those of the lines at a given conductor temperature.
+
+    7.1.2, maximum short-circuit currents: "f) Resistance RL of lines (overhead lines and cables) shall be
+    introduced at a temperature of 20 °C."
+
+    The resistance comes from the line's own data with the formula of VeraGrid's compile step,
+    R·(1 + alpha·(temperature - temp_base)), so it does not depend on whether the circuit was compiled at the
+    operating temperature. A line whose data give no positive factor keeps its compiled resistance, with a
+    warning.
+
+    :param nc: NumericalCircuit of the whole circuit, which is not modified
+    :param lines: Lines of the circuit
+    :param temperature: Conductor temperature (°C)
+    :param tolerance_mode: Impedance tolerance applied when compiling
+    :param logger: Logger
+    :return: Resistance of every branch of the circuit (p.u.)
+    """
+    resistance: Vec = nc.passive_branch_data.R.copy()
+    branch_index: Dict[str, int] = {idtag: k for k, idtag in enumerate(nc.passive_branch_data.idtag)}
+
+    for line in lines:
+        k: int | None = branch_index.get(line.idtag, None)
+        factor: float = 1.0 + line.alpha * (temperature - line.temp_base)
+
+        if k is None or not nc.passive_branch_data.active[k]:
+            pass
+        elif np.isfinite(factor) and factor > 0.0:
+            if tolerance_mode == BranchImpedanceMode.Lower:
+                factor *= 1.0 - line.tolerance / 100.0
+            elif tolerance_mode == BranchImpedanceMode.Upper:
+                factor *= 1.0 + line.tolerance / 100.0
+            else:
+                pass
+            resistance[k] = line.R * factor
+        else:
+            logger.add_warning(msg="IEC 60909: line resistance not converted to the conductor temperature",
+                               device_class=line.device_type.value, device=line.name,
+                               value=f"alpha={line.alpha}, temp_base={line.temp_base}",
+                               expected_value=f"1 + alpha·({temperature} - temp_base) > 0")
+
+    return resistance
+
+
+def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc_matrix:
     """
     Positive-sequence nodal admittance matrix of the branches of an island.
 
@@ -86,13 +139,14 @@ def compute_iec60909_admittance(nc: NumericalCircuit) -> sp.csc_matrix:
     ratio stays in the virtual taps, and the clock number in the vector group.
 
     :param nc: NumericalCircuit of the island
+    :param resistance: Series resistance of the branches of the island (p.u.)
     :return: Admittance matrix (p.u.) without any shunt element
     """
     branches = nc.passive_branch_data
     zeros: Vec = np.zeros(nc.nbr, dtype=float)
 
     return compute_admittances_seq(
-        R=branches.R,
+        R=resistance,
         X=branches.X,
         G=zeros,
         B=zeros,
@@ -209,20 +263,14 @@ def get_sources(nc: NumericalCircuit,
     return sources
 
 
-def log_iec60909_scope(left_out: Dict[str, Tuple[str, str]],
-                       lines: List[Line],
-                       apply_temperature: bool,
-                       logger: Logger) -> None:
+def log_iec60909_scope(left_out: Dict[str, Tuple[str, str]], logger: Logger) -> None:
     """
     Warn once per run about what the calculated currents do not include yet.
 
     7.1.2: "c) Impedance correction factors shall be introduced in the positive-, the negative- and the
-    zero-sequence system with exception of the impedances between neutral point and earth." "f) Resistance RL
-    of lines (overhead lines and cables) shall be introduced at a temperature of 20 °C."
+    zero-sequence system with exception of the impedances between neutral point and earth."
 
     :param left_out: Sources left out of the calculated currents: idtag -> (device class, name)
-    :param lines: Lines of the circuit
-    :param apply_temperature: Were the resistances compiled at the operating temperature?
     :param logger: Logger
     """
     logger.add_warning(msg="IEC 60909: the impedance correction factors K_G, K_T and K_S are not applied yet")
@@ -231,17 +279,9 @@ def log_iec60909_scope(left_out: Dict[str, Tuple[str, str]],
         logger.add_warning(msg="IEC 60909: source not included in the short-circuit current yet",
                            device_class=device_class, device=name)
 
-    lines_off_20: int = sum(1 for line in lines
-                            if line.active and line.alpha != 0.0
-                            and (line.temp_oper if apply_temperature else line.temp_base) != 20.0)
-    if lines_off_20 > 0:
-        logger.add_warning(msg="IEC 60909: lines whose resistance is not at 20 °C",
-                           value=lines_off_20, expected_value=0)
-    else:
-        pass
-
 
 def short_circuit_iec60909(nc: NumericalCircuit,
+                           resistance: Vec,
                            bus_index: int,
                            fault_type: FaultType,
                            fault_impedance: complex,
@@ -268,6 +308,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     factor √3".
 
     :param nc: NumericalCircuit of the island
+    :param resistance: Series resistance of the branches of the island (p.u.)
     :param bus_index: Faulted bus index in the island
     :param fault_type: FaultType
     :param fault_impedance: Fault impedance of the event (p.u.)
@@ -306,13 +347,13 @@ def short_circuit_iec60909(nc: NumericalCircuit,
         pass
 
     # Converters join AC and DC buses in one island, but only AC branches carry the short-circuit current.
-    y_branches: sp.csc_matrix = compute_iec60909_admittance(nc=nc)
+    y_branches: sp.csc_matrix = compute_iec60909_admittance(nc=nc, resistance=resistance)
     _, labels = connected_components(abs(y_branches), directed=False)
     connected: BoolVec = labels == labels[bus_index]
 
     branches = nc.passive_branch_data
     short_branches: StrVec = branches.names[connected[branches.F]
-                                            & (np.abs(branches.R + 1j * branches.X) < MIN_BRANCH_IMPEDANCE)]
+                                            & (np.abs(resistance + 1j * branches.X) < MIN_BRANCH_IMPEDANCE)]
     if len(short_branches) > 0:
         logger.add_error(msg="IEC 60909: branches without impedance connected to the faulted bus",
                          device=name, value=", ".join(short_branches), expected_value="Impedance, or a switch")

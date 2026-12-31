@@ -19,8 +19,10 @@ from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circu
     calc_short_circuit_seq_with_vsc, )
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_3p import short_circuit_abc
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import (
-    short_circuit_iec60909,
-    log_iec60909_scope)
+    MAX_CASE_TEMPERATURE,
+    get_iec60909_resistances,
+    log_iec60909_scope,
+    short_circuit_iec60909)
 from VeraGridEngine.Simulations.ShortCircuitStudies.short_circuit_results import ShortCircuitResults
 from VeraGridEngine.DataStructures.numerical_circuit import NumericalCircuit
 from VeraGridEngine.Devices import Line, Bus
@@ -569,6 +571,17 @@ class ShortCircuitDriver(SimulationDriverTemplate):
         # IEC 60909: external grids by idtag, and the sources left out of the calculated currents
         external_grids = {elm.idtag: elm for elm in grid.get_external_grids()}
         iec_left_out: dict[str, tuple[str, str]] = dict()
+        iec_resistance: Vec = nc.passive_branch_data.R
+        if any(event.method == MethodShortCircuit.iec60909 for index, event in enumerate(grid.short_circuit_event)
+               if self.fault_indices is None or index in self.fault_indices):
+            # A new array: the other methods keep the compiled resistances.
+            iec_resistance = get_iec60909_resistances(nc=nc,
+                                                      lines=grid.lines,
+                                                      temperature=MAX_CASE_TEMPERATURE,
+                                                      tolerance_mode=pf_options.branch_impedance_tolerance_mode,
+                                                      logger=self.logger)
+        else:
+            pass
 
         for k_sc, sc_definition in ((index, event) for index, event in enumerate(grid.short_circuit_event)
                                     if self.fault_indices is None or index in self.fault_indices):
@@ -721,6 +734,7 @@ class ShortCircuitDriver(SimulationDriverTemplate):
 
                                     fault_currents = short_circuit_iec60909(
                                         nc=island,
+                                        resistance=iec_resistance[island.passive_branch_data.original_idx],
                                         bus_index=island_bus_index,
                                         fault_type=sc_definition.fault_type,
                                         fault_impedance=sc_definition.get_fault_impedance(),
@@ -816,10 +830,7 @@ class ShortCircuitDriver(SimulationDriverTemplate):
 
         if any(event.method == MethodShortCircuit.iec60909 and results.fault_solved[k_sc] == 1
                for k_sc, event in enumerate(grid.short_circuit_event)):
-            log_iec60909_scope(left_out=iec_left_out,
-                               lines=grid.lines,
-                               apply_temperature=pf_options.apply_temperature_correction,
-                               logger=self.logger)
+            log_iec60909_scope(left_out=iec_left_out, logger=self.logger)
         else:
             pass
 

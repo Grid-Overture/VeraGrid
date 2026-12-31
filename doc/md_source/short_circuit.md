@@ -426,7 +426,9 @@ bus of the event. Branch currents and voltages are not calculated.
   $r_1 + jx_1$, and external grids in `VD` or `PV` mode with their $r + jx$.
   Static generators, VSC and HVDC links are left out, and the logger names them.
 - **Network:** loads, shunts, line capacitances and magnetising admittances are
-  neglected, and the taps are in their main position.
+  neglected, and the taps are in their main position. The resistance of lines is
+  taken at 20 °C from their `alpha` and `temp_base`, whatever the temperature
+  option of the power flow.
 - **Not supported yet:** the correction factors $K_G$, $K_T$ and $K_S$, the
   minimum case (`iec_case=Iec60909Case.min`), unbalanced faults and fault
   impedances.

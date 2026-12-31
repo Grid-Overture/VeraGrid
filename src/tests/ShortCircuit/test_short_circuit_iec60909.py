@@ -16,8 +16,9 @@ import pytest
 
 import VeraGridEngine.api as vg
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import get_voltage_factor
-from VeraGridEngine.enumerations import (ExternalGridMode, FaultType, Iec60909Case, LogSeverity, MethodShortCircuit,
-                                         PhasesShortCircuit)
+from VeraGridEngine.Compilers.circuit_to_data import compile_numerical_circuit_at
+from VeraGridEngine.enumerations import (BranchImpedanceMode, ExternalGridMode, FaultType, Iec60909Case, LogSeverity,
+                                         MethodShortCircuit, PhasesShortCircuit)
 
 SBASE: float = 100.0
 
@@ -281,13 +282,81 @@ def test_left_out_sources_are_named_once() -> None:
     assert sum('correction factors' in msg for msg in messages(driver, LogSeverity.Warning)) == 1
 
 
-@pytest.mark.parametrize('temperature,warned', [(20.0, False), (75.0, True)])
-def test_line_temperature_is_warned(temperature: float, warned: bool) -> None:
-    """7.1.2 f) asks for the resistance of lines at 20 °C."""
-    grid = radial_grid(temp_oper=temperature)
+def warm_grid() -> vg.MultiCircuit:
+    """
+    A generator of j0.2 ohm feeding four resistive lines in series behind a closed switch, with their data at
+    different temperatures. At 20 °C they have 0.1, 0.2·(1 - 0.004·55), 0.3·(1 + 0.003·30) and 0.4 ohm.
+    """
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    source = grid.add_bus(vg.Bus(name='Source', Vnom=10.0, is_slack=True))
+    previous = grid.add_bus(vg.Bus(name='Bay', Vnom=10.0))
+    grid.add_switch(vg.Switch(bus_from=source, bus_to=previous))
+    grid.add_generator(source, vg.Generator(name='G', r1=0.0, x1=0.2))
+    for k, (r, alpha, temp_base, temp_oper) in enumerate([(0.1, 0.004, 20.0, 90.0), (0.2, 0.004, 75.0, 20.0),
+                                                          (0.3, 0.003, -10.0, 45.0), (0.4, 0.0, 75.0, 90.0)]):
+        bus = grid.add_bus(vg.Bus(name=f'B{k}', Vnom=10.0))
+        grid.add_line(vg.Line(bus_from=previous, bus_to=bus, name=f'L{k}', r=r, x=0.1, alpha=alpha,
+                              temp_base=temp_base, temp_oper=temp_oper, tolerance=10.0))
+        previous = bus
+    return grid
+
+
+WARM_GRID_R: float = 0.1 + 0.2 * (1 - 0.004 * 55) + 0.3 * (1 + 0.003 * 30) + 0.4
+
+
+@pytest.mark.parametrize('apply_temperature', [True, False])
+@pytest.mark.parametrize('tolerance_mode,tolerance', [(BranchImpedanceMode.Specified, 1.0),
+                                                      (BranchImpedanceMode.Lower, 0.9),
+                                                      (BranchImpedanceMode.Upper, 1.1)])
+def test_line_resistances_are_at_20_degrees(apply_temperature: bool, tolerance_mode: BranchImpedanceMode,
+                                            tolerance: float) -> None:
+    """7.1.2 f): whatever the temperature option of the power flow; its tolerance option is still applied."""
+    grid = warm_grid()
+    add_iec_fault(grid, grid.buses[-1])
+    driver = run(grid, pf_options=vg.PowerFlowOptions(apply_temperature_correction=apply_temperature,
+                                                      branch_impedance_tolerance_mode=tolerance_mode))
+    assert_current(driver, bus=5, event=0, un=10.0, zk=WARM_GRID_R * tolerance + 0.6j)
+    assert not any('not converted' in msg for msg in messages(driver, LogSeverity.Warning))
+
+
+@pytest.mark.parametrize('apply_temperature', [True, False])
+def test_line_temperature_does_not_reach_the_other_methods(apply_temperature: bool) -> None:
+    """In a mixed run each method keeps its own resistances, also with a circuit compiled beforehand."""
+    grid = warm_grid()
+    options = vg.PowerFlowOptions(apply_temperature_correction=apply_temperature)
+    pf = vg.power_flow(grid, options)
+    grid.add_short_circuit_event(vg.ShortCircuitEvent(device=grid.buses[-1], method=MethodShortCircuit.sequences))
+    alone = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None)
+    alone.run()
+
+    # the IEC 60909 event goes first and last, around the other method
+    grid.short_circuit_event.insert(0, vg.ShortCircuitEvent(device=grid.buses[-1],
+                                                            method=MethodShortCircuit.iec60909))
+    add_iec_fault(grid, grid.buses[-1])
+    compiled = compile_numerical_circuit_at(grid, t_idx=None, scn_idx=0, apply_temperature=apply_temperature,
+                                            fill_three_phase=True)
+    r_compiled = compiled.passive_branch_data.R.copy()
+    for numerical_circuit in (None, compiled):
+        mixed = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None,
+                                      numerical_circuit=numerical_circuit)
+        mixed.run()
+        assert_current(mixed, bus=5, event=0, un=10.0, zk=WARM_GRID_R + 0.6j)
+        assert_current(mixed, bus=5, event=2, un=10.0, zk=WARM_GRID_R + 0.6j)
+        for name in ('ICurrent', 'SCpower', 'voltage1', 'Sf1', 'If1', 'losses1'):
+            np.testing.assert_array_equal(getattr(mixed.results, name)[:, 1], getattr(alone.results, name)[:, 0])
+    np.testing.assert_array_equal(compiled.passive_branch_data.R, r_compiled)
+
+
+def test_line_that_cannot_be_converted_is_named() -> None:
+    """With alpha in % the factor at 20 °C is negative: the line keeps its resistance and is named."""
+    grid = radial_grid(alpha=0.4, temp_base=75.0, temp_oper=75.0)
+    grid.add_line(vg.Line(bus_from=grid.buses[0], bus_to=grid.buses[1], name='Off', r=0.01, x=0.1, active=False,
+                          alpha=0.4, temp_base=75.0))
     add_iec_fault(grid, grid.buses[1])
-    driver = run(grid, pf_options=vg.PowerFlowOptions(apply_temperature_correction=True))
-    assert any('20 °C' in msg for msg in messages(driver, LogSeverity.Warning)) == warned
+    add_iec_fault(grid, grid.buses[0])
+    driver = run(grid)
+    assert_current(driver, bus=1, event=0, un=10.0, zk=0.02 + 0.3j)
+    assert [entry.device for entry in driver.logger.entries if 'not converted' in entry.msg] == ['L']
 
 
 # ----------------------------------------------------------------------------------------------------------------------
