@@ -39,6 +39,7 @@ from VeraGridEngine.IO.iidm.devices import (
     IidmLoad,
     IidmPhaseTapChangerStep,
     IidmRatioTapChangerStep,
+    IidmRawExtension,
     IidmShunt,
     IidmStaticVarCompensator,
     IidmSubstation,
@@ -57,6 +58,7 @@ from VeraGridEngine.IO.iidm.devices import (
     TopologyKind,
 )
 from VeraGridEngine.IO.iidm.iidm_parser import parse_xiidm_file
+from VeraGridEngine.IO.base.short_circuit_data import get_tap_changer_switching, set_neutral_impedance
 
 
 def _uf_find(parent: Dict[int, int], node: int) -> int:
@@ -900,6 +902,9 @@ def _convert_two_windings_transformer(
             tc_type=tc_type,
         )
         elm.tap_changer.tap_position = tap_pos
+        elm.tap_changer.switching = get_tap_changer_switching(
+            on_load=tr.ratioTapChanger.loadTapChangingCapabilities
+        )
     else:
         pass
 
@@ -964,6 +969,83 @@ def _convert_three_windings_transformer(
         rate31=min(s3, s1),
     )
     grid.add_transformer3w(obj=elm)
+
+
+def _set_grounding(
+    device: dev.Generator | dev.Transformer2W,
+    r_name: str,
+    x_name: str,
+    attributes: Dict[str, str],
+    suffix: str,
+    logger: Logger,
+) -> None:
+    """
+    Set the neutral impedance of an earthed neutral from the grounding attributes of a Fortescue extension.
+
+    Interpretation: a missing attribute is 0. The schema makes them optional, and the reference serializer of powsybl
+    (GeneratorFortescueSerDe and those of the transformers) leaves out the ones that are 0 and reads them back as 0.
+
+    :param device: Machine, transformer or winding to fill.
+    :param r_name: Name of its resistance property.
+    :param x_name: Name of its reactance property.
+    :param attributes: Attributes of the extension or of its leg.
+    :param suffix: End of the name of the attributes, for the sides of a two-winding transformer.
+    :param logger: VeraGrid Logger.
+    """
+    values: List[float] = list()
+    name: str
+    for name in ("groundingR" + suffix, "groundingX" + suffix):
+        try:
+            values.append(float(attributes.get(name, "0")))
+        except ValueError:
+            # a value that cannot be used, which is logged and left without data
+            values.append(math.nan)
+    set_neutral_impedance(device=device, r_name=r_name, x_name=x_name, r=values[0], x=values[1], logger=logger)
+
+
+def _set_fortescue_neutrals(extensions: List[IidmRawExtension], grid: dev.MultiCircuit, logger: Logger) -> None:
+    """
+    Set the neutral impedances, in Ohm of their own side, of the generators and transformers with an earthed neutral.
+
+    :param extensions: Extensions of the file.
+    :param grid: MultiCircuit with the devices, whose code is the IIDM id.
+    :param logger: VeraGrid Logger.
+    """
+    generators: Dict[str, dev.Generator] = {elm.code: elm for elm in grid.generators}
+    transformers2w: Dict[str, dev.Transformer2W] = {elm.code: elm for elm in grid.transformers2w}
+    transformers3w: Dict[str, dev.Transformer3W] = {elm.code: elm for elm in grid.transformers3w}
+
+    extension: IidmRawExtension
+    for extension in extensions:
+        attributes: Dict[str, str] = dict(extension.attributes)
+        idn: str = extension.identifiable_id
+        if extension.extension_name == "generatorFortescue" and idn in generators:
+            if attributes.get("grounded", "").strip().lower() in ("true", "1"):
+                _set_grounding(generators[idn], "Rn", "Xn", attributes, "", logger)
+            else:
+                pass
+        elif extension.extension_name == "twoWindingsTransformerFortescue" and idn in transformers2w:
+            if attributes.get("connectionType1", "") == "Y_GROUNDED":
+                _set_grounding(transformers2w[idn], "Rn_f", "Xn_f", attributes, "1", logger)
+            else:
+                pass
+            if attributes.get("connectionType2", "") == "Y_GROUNDED":
+                _set_grounding(transformers2w[idn], "Rn_t", "Xn_t", attributes, "2", logger)
+            else:
+                pass
+        elif extension.extension_name == "threeWindingsTransformerFortescue" and idn in transformers3w:
+            transformer: dev.Transformer3W = transformers3w[idn]
+            windings: Dict[str, dev.Transformer2W] = {"leg1": transformer.winding1, "leg2": transformer.winding2,
+                                                      "leg3": transformer.winding3}
+            for tag, leg in extension.children:
+                leg_attributes: Dict[str, str] = dict(leg)
+                if tag in windings and leg_attributes.get("connectionType", "") == "Y_GROUNDED":
+                    # the external side of a winding is its from side
+                    _set_grounding(windings[tag], "Rn_f", "Xn_f", leg_attributes, "", logger)
+                else:
+                    pass
+        else:
+            pass
 
 
 def iidm_circuit_to_veragrid(iidm_circuit: IidmCircuit, logger: Logger | None = None) -> dev.MultiCircuit:
@@ -1160,6 +1242,7 @@ def iidm_circuit_to_veragrid(iidm_circuit: IidmCircuit, logger: Logger | None = 
         _convert_two_windings_transformer(tr2, grid, bus_by_id, bus_by_vl_node, branch_endpoints, log)
     for tr3 in iidm_circuit.three_windings_transformers:
         _convert_three_windings_transformer(tr3, grid, bus_by_id, bus_by_vl_node, log)
+    _set_fortescue_neutrals(extensions=iidm_circuit.raw_extensions, grid=grid, logger=log)
 
     # 7. HVDC Lines
     hvdc: IidmHvdcLine

@@ -38,6 +38,12 @@ from VeraGridEngine.IO.raw.versioned.base.loc import CoordinateSystem, LocationK
 from VeraGridEngine.basic_structures import Logger
 from VeraGridEngine.enumerations import ContingencyOperationTypes, WindingType
 from VeraGridEngine.IO.raw.dyr_to_veragrid import convert_dynamics
+from VeraGridEngine.IO.base.short_circuit_data import (set_machine_neutral_in_total, set_neutral_impedance,
+                                                       set_short_circuit_value)
+
+
+# mark of an impedance without data
+NO_IMPEDANCE: float = 1e-20
 
 
 class PsseAuxiliaryConverter:
@@ -264,15 +270,67 @@ class PsseAuxiliaryConverter:
                                 tuple(self.buses[number] for number in ordered),
                                 'Resolved subsystem membership; unresolved/outside participation bus retained' if unresolved_weights else 'Resolved subsystem membership')
 
+    def set_machine_short_circuit_data(self, generator: dev.Generator, entry: SequenceGenerator, mbase: float,
+                                       neutral: tuple[float | None, float | None], replace: bool) -> None:
+        """Set the stator resistance and the neutral of a machine, in Ohm.
+
+        Interpretation: the base voltage of the machine is that of its bus.
+
+        :param generator: Machine to fill.
+        :param entry: Its sequence record.
+        :param mbase: Base power of the machine (MVA).
+        :param neutral: Neutral impedance given so far (p.u. of the system), None for the parts never given.
+        :param replace: Does the record replace the previous data?
+        """
+        voltage: float = self.buses[entry.bus].Vnom
+        if replace:
+            generator.Rg = NO_IMPEDANCE
+        else:
+            pass
+        if entry.r_positive is not None and voltage > 0:
+            set_short_circuit_value(device=generator, prop_name='Rg', value=entry.r_positive * voltage ** 2 / mbase,
+                                    logger=self.logger, zero_is_data=True)
+        else:
+            pass
+
+        generator.Rn = generator.Xn = NO_IMPEDANCE
+        r, x = neutral
+        if (generator.R0 != 0 or generator.X0 != 0) and r is not None and x is not None:
+            base: float = voltage ** 2 / self.grid.Sbase if voltage > 0 else 1.0
+            set_machine_neutral_in_total(machine=generator, r=r * base, x=x * base, logger=self.logger)
+        else:
+            # without zero-sequence impedance there is no path to earth
+            pass
+
+    def set_transformer_neutrals(self, transformer: dev.Transformer2W, entry: SequenceTransformer) -> None:
+        """Set the neutrals of an applied record, which has no neutral impedance: those it gives are 0.
+
+        :param transformer: Transformer to fill.
+        :param entry: Its sequence record.
+        """
+        for connection, r_name, x_name, r, x in (
+                (transformer.conn_f, 'Rn_f', 'Xn_f', entry.r_ground_1, entry.x_ground_1),
+                (transformer.conn_t, 'Rn_t', 'Xn_t', entry.r_ground_2, entry.x_ground_2)):
+            if connection != WindingType.GroundedStar:
+                setattr(transformer, r_name, NO_IMPEDANCE)
+                setattr(transformer, x_name, NO_IMPEDANCE)
+            elif r is not None and x is not None:
+                set_neutral_impedance(device=transformer, r_name=r_name, x_name=x_name, r=r, x=x, logger=self.logger)
+            else:
+                pass
+
     def convert_sequences(self) -> None:
         """Apply native sequence fields on system base, retaining unmatched network models."""
         neutrals: dict[tuple[int, str], complex] = dict()
+        given_neutrals: dict[tuple[int, str], tuple[float | None, float | None]] = dict()
         grounded_paths: set[tuple[int, str]] = set()
         for document in self.source.seq_files:
             if document.change == ChangeMode.REPLACE:
                 neutrals.clear()
+                given_neutrals.clear()
                 grounded_paths.clear()
                 for key, generator in self.generators.items():
+                    generator.Rg = generator.Rn = generator.Xn = NO_IMPEDANCE
                     raw: RawGeneratorLike = self.raw_generators[key]
                     if raw.MBASE > 0 and not raw.XT:
                         generator.R1 = generator.R2 = generator.R0 = raw.ZR * self.grid.Sbase / raw.MBASE
@@ -287,6 +345,7 @@ class PsseAuxiliaryConverter:
                     transformer.conn_f = WindingType.Delta
                     transformer.conn_t = WindingType.Delta
                     transformer.R0 = transformer.X0 = 0.0
+                    transformer.Rn_f = transformer.Xn_f = transformer.Rn_t = transformer.Xn_t = NO_IMPEDANCE
             else:
                 pass
             for record in document.records:
@@ -353,6 +412,11 @@ class PsseAuxiliaryConverter:
                             grounded_paths.add(key)
                         else:
                             grounded_paths.discard(key)
+                        given_r, given_x = given_neutrals.get(key, (None, None))
+                        given_neutrals[key] = (next_neutral.real if entry.r_ground is not None else given_r,
+                                               next_neutral.imag if entry.x_ground is not None else given_x)
+                        self.set_machine_short_circuit_data(generator=generator, entry=entry, mbase=raw.MBASE,
+                                                            neutral=given_neutrals[key], replace=initial)
                         status = PsseConversionStatus.PARTIAL if entry.x_transient is not None or entry.x_synchronous is not None or entry.reference_angle is not None else PsseConversionStatus.CONVERTED
                         message = 'Applied machine sequence impedance on system MVA base; extra fault parameters retained' if status == PsseConversionStatus.PARTIAL else 'Applied machine sequence impedance on system MVA base'
                     else:
@@ -417,6 +481,7 @@ class PsseAuxiliaryConverter:
                                 transformer.conn_t = connection[1]
                             else:
                                 pass
+                            self.set_transformer_neutrals(transformer=transformer, entry=entry)
                             target = transformer
                             status = PsseConversionStatus.CONVERTED
                             message = 'Applied simple two-winding zero-sequence topology and winding impedance'

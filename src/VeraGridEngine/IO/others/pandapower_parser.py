@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import math
+import re
 from contextlib import closing
-from typing import Dict
+from typing import Dict, Tuple
 import sqlite3
 import json
 import numpy as np
@@ -17,6 +18,8 @@ import VeraGridEngine.Devices as dev
 from VeraGridEngine.enumerations import (ExternalGridMode, TapChangerTypes, GeneratorControlMode)
 from VeraGridEngine.Devices.types import ALL_DEV_TYPES
 from VeraGridEngine.basic_structures import Logger
+from VeraGridEngine.IO.base.short_circuit_data import (get_tap_changer_switching, set_neutral_impedance,
+                                                       set_short_circuit_value)
 
 from VeraGridEngine.Utils.optional_dependencies import optional_dependency_failure
 
@@ -224,6 +227,89 @@ def is_pandapower_file(file_path: str):
         return False
 
 
+def get_given_number(row: pd.Series, *names: str) -> float | None:
+    """
+    Read a number of a table only if the table gives it.
+
+    :param row: Row of a pandapower table
+    :param names: Names of the column, in order of preference
+    :return: Number, or None without the column or without a value in it
+    """
+    for name in names:
+        value = pd.to_numeric(row.get(name, None), errors="coerce")
+        if value is not None and pd.notna(value):
+            return float(value)
+        else:
+            pass
+    return None
+
+
+def set_given_neutral(device: dev.Generator | dev.Transformer2W, r_name: str, x_name: str,
+                      r: float | None, x: float | None, logger: Logger) -> None:
+    """
+    Set the neutral impedance given by a table.
+
+    Interpretation: where only one part is given the other is 0, as in pandapower, which fills the missing one with 0
+    (pd2ppc_zero.py).
+
+    :param device: Machine, transformer or winding to fill
+    :param r_name: Name of its resistance property
+    :param x_name: Name of its reactance property
+    :param r: Resistance (Ohm), None when the table has none
+    :param x: Reactance (Ohm), None when the table has none
+    :param logger: Logger
+    """
+    if r is None and x is None:
+        pass
+    else:
+        set_neutral_impedance(device=device, r_name=r_name, x_name=x_name, r=0.0 if r is None else r,
+                              x=0.0 if x is None else x, logger=logger)
+
+
+def set_transformer_neutrals(row: pd.Series, sides: Dict[str, Tuple[dev.Transformer2W, str]], logger: Logger) -> None:
+    """
+    Set the neutral impedance of the windings of a transformer, in Ohm of their own side.
+
+    A column of a side (rn_hv_ohm, xn_hv_ohm...) goes to that side. rn_ohm and xn_ohm go to the earthed winding of
+    the vector group.
+
+    Interpretation: when the vector group earths several windings, rn_ohm and xn_ohm do not say which is theirs, and
+    the neutrals are left without data. A side that the vector group does not earth is also left without data.
+
+    :param row: Row of the table trafo or trafo3w
+    :param sides: Device and side, "f" or "t", of each winding, from high to low voltage
+    :param logger: Logger
+    """
+    group = row.get("vector_group", None)
+    windings = re.findall("yn|zn|y|z|d", re.sub("[0-9]", "", group).lower()) if isinstance(group, str) else list()
+    is_known: bool = len(windings) == len(sides)
+    earthed = [name for name, winding in zip(sides, windings) if is_known and winding in ("yn", "zn")]
+
+    for name, (device, end) in sides.items():
+        r = get_given_number(row, f"rn_{name}_ohm")
+        x = get_given_number(row, f"xn_{name}_ohm")
+        if r is None and x is None and earthed == [name]:
+            r = get_given_number(row, "rn_ohm")
+            x = get_given_number(row, "xn_ohm")
+        else:
+            pass
+
+        if not is_known or name in earthed:
+            set_given_neutral(device=device, r_name="Rn_" + end, x_name="Xn_" + end, r=r, x=x, logger=logger)
+        elif r or x:
+            logger.add_warning("Neutral impedance of a winding that is not earthed, left without data",
+                               device=str(row["name"]), device_property=f"rn_{name}_ohm, xn_{name}_ohm",
+                               value=f"{r}, {x}")
+        else:
+            pass
+
+    if len(earthed) > 1 and (get_given_number(row, "rn_ohm") or get_given_number(row, "xn_ohm")):
+        logger.add_warning("Neutral impedance without its winding, left without data", device=str(row["name"]),
+                           device_property="rn_ohm, xn_ohm", value=str(group))
+    else:
+        pass
+
+
 class Panda2VeraGrid:
     __slots__ = (
         "logger",
@@ -380,9 +466,78 @@ class Panda2VeraGrid:
 
                 elm.rdfid = row.get('uuid', elm.idtag)
 
+                self.set_external_grid_short_circuit_data(elm=elm, row=row, vnom=bus.Vnom)
+
                 grid.add_external_grid(bus, elm)
 
                 self.register(panda_type="ext_grid", panda_code=idx, api_obj=elm)
+
+    def set_external_grid_short_circuit_data(self, elm: dev.ExternalGrid, row: pd.Series, vnom: float) -> None:
+        """
+        Set the IEC 60909 data of an external grid.
+
+        Interpretation: the voltage of the short-circuit power is the nominal voltage of the connection bus.
+
+        :param elm: External grid to fill
+        :param row: Row of the table ext_grid
+        :param vnom: Nominal voltage of its bus (kV)
+        """
+        for case in ("max", "min"):
+            power = get_given_number(row, f"s_sc_{case}_mva")
+            rx = get_given_number(row, f"rx_{case}")
+            r0x0 = get_given_number(row, f"r0x0_{case}")
+            x0x = get_given_number(row, f"x0x_{case}")
+            set_short_circuit_value(device=elm, prop_name="Ikq_" + case, logger=self.logger,
+                                    value=power / (math.sqrt(3.0) * vnom) if power is not None and vnom > 0.0 else None)
+            set_short_circuit_value(device=elm, prop_name="RX_" + case, logger=self.logger, zero_is_data=True, value=rx)
+            set_short_circuit_value(device=elm, prop_name="R0X0_" + case, logger=self.logger, zero_is_data=True,
+                                    value=r0x0)
+            if x0x is not None and rx is not None and r0x0 is not None:
+                # pandapower gives X0/X1, and the device holds the ratio of the magnitudes
+                set_short_circuit_value(device=elm, prop_name="Z0Z1_" + case, logger=self.logger,
+                                        value=x0x * math.hypot(1.0, r0x0) / math.hypot(1.0, rx))
+            elif x0x is not None:
+                self.logger.add_warning("X0/X1 without both R/X ratios, Z0/Z1 left without data", device=elm.name,
+                                        device_class=elm.device_type.value, device_property=f"x0x_{case}", value=x0x)
+            else:
+                pass
+
+    def set_generator_short_circuit_data(self, elm: dev.Generator, row: pd.Series) -> None:
+        """
+        Set the IEC 60909 data of a generator. The subtransient reactance is left without data: it is in p.u. of
+        sn_mva, which the importer does not read.
+
+        :param elm: Generator to fill
+        :param row: Row of the table gen
+        """
+        set_short_circuit_value(device=elm, prop_name="Vnom", logger=self.logger,
+                                value=get_given_number(row, "vn_kv"))
+        set_short_circuit_value(device=elm, prop_name="Pfnom", logger=self.logger, maximum=1.0,
+                                value=get_given_number(row, "cos_phi"))
+        set_short_circuit_value(device=elm, prop_name="Rg", logger=self.logger, zero_is_data=True,
+                                value=get_given_number(row, "rdss_ohm"))
+        set_short_circuit_value(device=elm, prop_name="Vreg_range", logger=self.logger,
+                                value=get_given_number(row, "pg_percent"))
+        # r0 and x0 are not imported, so R0 and X0 have no neutral to take out
+        set_given_neutral(device=elm, r_name="Rn", x_name="Xn", r=get_given_number(row, "rn_ohm"),
+                          x=get_given_number(row, "xn_ohm"), logger=self.logger)
+
+    def set_unit_transformers(self) -> None:
+        """
+        Set the transformer of each power station unit, once generators and transformers exist.
+        """
+        for idx, row in self.panda_net.gen.iterrows():
+            generator = self.get_api_object_by_registry(panda_type="gen", panda_code=idx)
+            code = get_given_number(row, "power_station_trafo")
+            if generator is not None and code is not None:
+                transformer = self.get_api_object_by_registry(panda_type="trafo", panda_code=code)
+                if transformer is not None:
+                    generator.unit_transformer = transformer
+                else:
+                    self.logger.add_warning("Power station transformer not found", device=generator.name,
+                                            device_property="power_station_trafo", value=code)
+            else:
+                pass
 
     def parse_loads(self, grid: dev.MultiCircuit, bus_dictionary: Dict[str, dev.Bus]):
         """
@@ -556,6 +711,8 @@ class Panda2VeraGrid:
 
                 elm.rdfid = row.get('uuid', elm.idtag)
 
+                self.set_generator_short_circuit_data(elm=elm, row=row)
+
                 grid.add_generator(bus=bus, api_obj=elm)  # Add generator to the grid
 
                 self.register(panda_type="gen", panda_code=idx, api_obj=elm)
@@ -635,6 +792,8 @@ class Panda2VeraGrid:
             if tc is not None:
                 elm.tap_changer = tc
 
+            set_transformer_neutrals(row=row, sides={"hv": (elm, "f"), "lv": (elm, "t")}, logger=self.logger)
+
             grid.add_transformer2w(elm)
 
             self.register(panda_type="trafo", panda_code=idx, api_obj=elm)
@@ -713,7 +872,7 @@ class Panda2VeraGrid:
                 asymmetry_angle = 90.0
 
             # Build GridCal TapChanger
-            return dev.TapChanger(
+            tap_changer = dev.TapChanger(
                 total_positions=row['tap_max'] - row['tap_min'] + 1,
                 neutral_position=row['tap_neutral'],
                 normal_position=row['tap_pos'],
@@ -721,6 +880,12 @@ class Panda2VeraGrid:
                 asymmetry_angle=asymmetry_angle,
                 tc_type=tc_type
             )
+            # Interpretation: oltc is False by default, so False does not say that the changer is off load
+            on_load = row.get("oltc", None)
+            tap_changer.switching = get_tap_changer_switching(
+                on_load=True if pd.notna(on_load) and bool(on_load) else None
+            )
+            return tap_changer
         else:
             if tap_changer_type is not None and pd.notna(tap_changer_type):
                 self.logger.add_warning("Pandapower tap changer has incomplete position data", device=str(row.name))
@@ -789,6 +954,10 @@ class Panda2VeraGrid:
             tc = self.extract_tap_changers(row)
             if tc is not None:
                 elm.winding1.tap_changer = tc
+
+            # the external side of a winding is its from side
+            set_transformer_neutrals(row=row, sides={"hv": (elm.winding1, "f"), "mv": (elm.winding2, "f"),
+                                                     "lv": (elm.winding3, "f")}, logger=self.logger)
 
             grid.add_transformer3w(elm)
 
@@ -1193,6 +1362,7 @@ class Panda2VeraGrid:
             self.parse_static_generators(grid=grid, bus_dictionary=bus_dict)
             self.parse_transformers(grid=grid, bus_dictionary=bus_dict)
             self.parse_transformers3W(grid=grid, bus_dictionary=bus_dict)
+            self.set_unit_transformers()
 
             if convert_switches:
                 self.parse_switches(grid=grid, bus_dictionary=bus_dict)

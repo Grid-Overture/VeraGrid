@@ -15,6 +15,7 @@ import VeraGridEngine.Devices as dev
 from VeraGridEngine.basic_structures import Logger
 from VeraGridEngine.Devices.Protection.time_current_curve import TimeCurrentCurve
 from VeraGridEngine.enumerations import ExternalGridMode, ShuntConnectionType, WindingType, LoadModelType, ShuntControlMode, ProtectionTimeMode, GeneratorControlMode
+from VeraGridEngine.IO.base.short_circuit_data import set_neutral_impedance, set_short_circuit_value
 from VeraGridEngine.IO.opendss.native_parser import DSSCircuit, DSSObject, parse_opendss
 from VeraGridEngine.Templates.Rms.synchronous_machines.gencls_rms_template import GenclsRmsParameters, configure_gencls_block, get_gencls_rms_template
 from VeraGridEngine.Templates.Rms.buses.bus_rms_template import initialize_bus_rms
@@ -652,7 +653,7 @@ def _windings(obj: DSSObject) -> list[dict[str, str]]:
                 windings = windings[:count]
         elif key == 'wdg':
             selected = int(value) - 1
-        elif key in ('bus', 'kv', 'kva', 'conn', '%r', 'tap'):
+        elif key in ('bus', 'kv', 'kva', 'conn', '%r', 'tap', 'rneut', 'xneut'):
             if 0 <= selected < len(windings):
                 windings[selected][key] = value
             else:
@@ -1277,6 +1278,10 @@ def _convert_generator(obj: DSSObject, buses: dict[str, dev.Bus], grid: dev.Mult
             generator: dev.Generator = dev.Generator(name=obj.name, P=p, Q=q, Snom=sn, control_mode=GeneratorControlMode.Q,
                 active=values.get('enabled', 'yes').lower() not in ('no', 'n', 'false', '0'),
                 r1=xd * scale / xr, x1=xd * scale, r2=0.0, x2=x_fault, r0=0.0, x0=x_fault)
+            if 'kv' in values:
+                set_short_circuit_value(device=generator, prop_name='Vnom', value=kv, logger=logger)
+            else:
+                pass
             grid.add_generator(bus=bus, api_obj=generator)
             if bus.rms_model.empty():
                 initialize_bus_rms(bus, vf=grid.var_factory)
@@ -1390,6 +1395,46 @@ def _convert_load(obj: DSSObject, buses: dict[str, dev.Bus], grid: dev.MultiCirc
             pass
 
 
+def _neutral_number(value: str) -> float:
+    """Evaluate a neutral impedance, which does not stop the import when it cannot be read.
+
+    :param value: Number or expression.
+    :return: Value, NaN when it cannot be read.
+    """
+    try:
+        return _number(value)
+    except (ValueError, ArithmeticError):
+        return math.nan
+
+
+def _set_winding_neutral(branch: dev.Transformer2W, winding: dict[str, str], at_from: bool, logger: Logger) -> None:
+    """Set the neutral impedance of a wye winding, in Ohm of its side.
+
+    Interpretation: OpenDSS connects the neutral to node 0, the earth, unless the bus names another node for it
+    ("Default all other conductors to a ground connection", ProcessBusDefs in Circuit.pas). Then rneut and xneut,
+    which go from that node to earth, have no effect, and the neutral is left without data. A negative rneut, the
+    default, is an open neutral, and the default of xneut is 0.
+
+    :param branch: Transformer to fill.
+    :param winding: Winding properties.
+    :param at_from: Is the winding at the from side?
+    :param logger: Diagnostic destination.
+    :return: None.
+    """
+    nodes: list[str] = winding.get('bus', '').split('.')[1:]
+    if winding.get('conn', 'wye').lower() in ('d', 'delta', 'll') or 'rneut' not in winding:
+        pass
+    elif _neutral_number(winding['rneut']) < 0.0:
+        pass
+    elif len(nodes) != 4 or nodes[3].strip() == '0':
+        logger.add_warning(msg='Neutral impedance without its own node, left without data', device=branch.name,
+                           value=winding['rneut'], device_property='rneut', device_class='OpenDSS import')
+    else:
+        set_neutral_impedance(device=branch, r_name='Rn_f' if at_from else 'Rn_t',
+                              x_name='Xn_f' if at_from else 'Xn_t', r=_neutral_number(winding['rneut']),
+                              x=_neutral_number(winding.get('xneut', '0')), logger=logger)
+
+
 def _convert_transformer(obj: DSSObject, buses: dict[str, dev.Bus], grid: dev.MultiCircuit, logger: Logger) -> None:
     """Convert two-winding transformers to balanced fixed-tap equivalents.
 
@@ -1438,6 +1483,7 @@ def _convert_transformer(obj: DSSObject, buses: dict[str, dev.Bus], grid: dev.Mu
                 else:
                     logger.add_warning(msg='Transformer has unsupported phase mapping', device=obj.name, device_class='OpenDSS import')
             else:
-                pass
+                _set_winding_neutral(branch=branch, winding=windings[0], at_from=True, logger=logger)
+                _set_winding_neutral(branch=branch, winding=windings[1], at_from=False, logger=logger)
             grid.add_transformer2w(obj=branch)
             logger.add_warning(msg='Transformer phase shift, grounding details and regulator controls may differ from OpenDSS', device=obj.name, device_class='OpenDSS import')

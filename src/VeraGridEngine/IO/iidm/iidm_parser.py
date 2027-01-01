@@ -677,10 +677,11 @@ def _parse_ratio_tap_changer(elem: ET.Element) -> IidmRatioTapChanger:
     else:
         pass
 
+    on_load: str | None = elem.attrib.get("loadTapChangingCapabilities", None)
     rtc: IidmRatioTapChanger = IidmRatioTapChanger(
         low_tap_position=_parse_int(elem.attrib.get("lowTapPosition", None), 0),
         tap_position=_parse_int(elem.attrib.get("tapPosition", None), 0),
-        load_tap_changing_capabilities=_parse_bool(elem.attrib.get("loadTapChangingCapabilities", None), False),
+        load_tap_changing_capabilities=None if on_load is None else _parse_bool(on_load),
         regulating=_parse_bool(elem.attrib.get("regulating", None), False),
         regulation_mode=_parse_ratio_regulation_mode(elem.attrib.get("regulationMode", None)),
         regulation_value=reg_val,
@@ -1649,6 +1650,7 @@ def _parse_network_element(root: ET.Element, logger: Logger | None = None) -> Ii
                             identifiable_id=ext_target_id,
                             extension_name=ext_tag,
                             attributes=attrs_list,
+                            children=[(_strip_ns(elm.tag), list(elm.attrib.items())) for elm in ext_child],
                         )
                     )
         else:
