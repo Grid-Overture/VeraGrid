@@ -427,7 +427,9 @@ bus of the event. Branch currents and voltages are not calculated.
   Static generators, STATCOMs, VSC and HVDC links are left out, and the logger
   names them.
 - **Network:** loads (current injections included), shunts, line capacitances and
-  magnetising admittances are neglected, and the taps are in their main position.
+  magnetising admittances are neglected. Transformers have their rated ratio and
+  the impedance of the main position of their tap changer (`neutral_position`),
+  whatever the present tap, and their resistance has no temperature correction.
   The resistance of lines is taken at 20 °C from their `alpha` and `temp_base`,
   whatever the temperature option of the power flow.
 - **Voltage factor:** $c_{max}$ is 1.10 from 100 V up; below it, the fault is not
@@ -439,7 +441,9 @@ bus of the event. Branch currents and voltages are not calculated.
   impedances.
 
 A fault that cannot be calculated has `fault_solved` equal to 0, and the logger
-gives the reason: for instance, a source without a short-circuit impedance.
+gives the reason: for instance, a source without a short-circuit impedance, or a
+transformer whose impedance factors depend on the tap and whose main position is
+out of its table or has a tap module other than 1.
 
 VeraGrid merges the buses of closed switches and of branches of 0 p.u., which
 loses the ratio and the phase shift of the branch. A fault connected to them is

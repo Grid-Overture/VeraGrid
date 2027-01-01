@@ -9,7 +9,7 @@ The hand calculations are in ohms: I"k = c·Un / (√3·Zk), Formula (33), with 
 """
 from __future__ import annotations
 
-from typing import List
+from typing import List, Tuple
 
 import numpy as np
 import pytest
@@ -17,8 +17,9 @@ import pytest
 import VeraGridEngine.api as vg
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import get_voltage_factor
 from VeraGridEngine.Compilers.circuit_to_data import compile_numerical_circuit_at
+from VeraGridEngine.Devices.Branches.tap_changer import TapChanger
 from VeraGridEngine.enumerations import (BranchImpedanceMode, ExternalGridMode, FaultType, Iec60909Case, LogSeverity,
-                                         MethodShortCircuit, PhasesShortCircuit)
+                                         MethodShortCircuit, PhasesShortCircuit, TapChangerTypes)
 
 SBASE: float = 100.0
 
@@ -97,7 +98,7 @@ def test_transformer(hv: float, lv: float, vector_group: int) -> None:
     """
     Generators on both sides of a transformer, whose rated voltages may differ from those of the buses.
 
-    Impedances are transferred with the rated transformation ratio, 5.1: "The impedances of the equipment in
+    Impedances are transferred with the rated transformation ratio, 5.2: "The impedances of the equipment in
     superimposed or subordinated networks are to be divided or multiplied by the square of the rated
     transformation ratio tr."
     """
@@ -647,3 +648,233 @@ def test_methods_can_be_mixed_in_one_run() -> None:
     assert_current(mixed, bus=1, event=1, un=10.0, zk=0.02 + 0.3j)
     for name in ('ICurrent', 'SCpower', 'voltage1', 'Sf1', 'If1'):
         np.testing.assert_array_equal(getattr(mixed.results, name)[:, 0], getattr(alone.results, name)[:, 0])
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Transformers at the main position of their tap changer, 5.2 c), whatever the present one
+# ----------------------------------------------------------------------------------------------------------------------
+
+# Factors of the resistance and of the reactance at five positions, the main one in the middle
+NO_TABLE = (np.ones(5), np.ones(5))
+TABLE = (np.array([1.5, 1.2, 1.0, 0.8, 0.5]), np.array([1.3, 1.1, 1.0, 0.9, 0.7]))
+# as the DGS importer writes it for the windings of a three-winding transformer: 1 / module^2
+SQUARE_TABLE = (1.0 / np.linspace(0.9, 1.1, 5) ** 2, 1.0 / np.linspace(0.9, 1.1, 5) ** 2)
+# the impedance of the main position is not the stored one
+OFFSET_TABLE = (np.array([1.5, 1.4, 1.25, 1.1, 0.9]), np.array([1.4, 1.3, 1.2, 1.1, 1.0]))
+
+
+def set_tap(elm: vg.Transformer2W, position: int, table: Tuple[np.ndarray, np.ndarray] = NO_TABLE,
+            tc_type: TapChangerTypes = TapChangerTypes.VoltageRegulation, neutral: int = 2) -> None:
+    """Give a transformer or a winding five positions of 5 % and move it to one, with its module and phase."""
+    elm.tap_changer = TapChanger(total_positions=5, neutral_position=2, normal_position=2, dV=0.05, tc_type=tc_type)
+    elm.tap_changer.neutral_position = neutral
+    assert elm.tap_changer.set_impedance_correction_values(*table)
+    elm.tap_changer.tap_position = position
+    elm.tap_module = elm.tap_changer.get_tap_module()
+    elm.tap_phase = elm.tap_changer.get_tap_phase()
+
+
+def tapped_grid(hv: float = 110.0, lv: float = 20.0, hv_at_from: bool = True, **kwargs) -> vg.MultiCircuit:
+    """Generators of 0.01 + j0.1 (110 kV) and 0.02 + j0.9 p.u. (20 kV), a transformer T of 0.005 + j0.12, two faults."""
+    grid = vg.MultiCircuit(Sbase=SBASE)
+    high = grid.add_bus(vg.Bus(name='HV', Vnom=110.0, is_slack=True))
+    low = grid.add_bus(vg.Bus(name='LV', Vnom=20.0))
+    grid.add_generator(high, vg.Generator(name='G1', r1=0.01, x1=0.1))
+    grid.add_generator(low, vg.Generator(name='G2', r1=0.02, x1=0.9))
+    grid.add_transformer2w(vg.Transformer2W(bus_from=high if hv_at_from else low, bus_to=low if hv_at_from else high,
+                                            name='T', HV=hv, LV=lv, nominal_power=50.0, r=0.005, x=0.12, **kwargs))
+    add_iec_fault(grid, high)
+    add_iec_fault(grid, low)
+    return grid
+
+
+def assert_tapped(driver: vg.ShortCircuitDriver, z_t: complex, hv: float = 110.0, lv: float = 20.0) -> None:
+    """Check both faults of tapped_grid with a transformer of z_t p.u., in ohms of each side."""
+    z_g1 = (0.01 + 0.1j) * 110.0 ** 2 / SBASE
+    z_g2 = (0.02 + 0.9j) * 20.0 ** 2 / SBASE
+    z_t_lv = z_t * lv ** 2 / SBASE
+    path_lv = z_g1 * (lv / hv) ** 2 + z_t_lv
+    path_hv = (z_g2 + z_t_lv) * (hv / lv) ** 2
+    assert_current(driver, bus=0, event=0, un=110.0, zk=z_g1 * path_hv / (z_g1 + path_hv))
+    assert_current(driver, bus=1, event=1, un=20.0, zk=z_g2 * path_lv / (z_g2 + path_lv))
+
+
+@pytest.mark.parametrize('tc_type', [TapChangerTypes.NoRegulation, TapChangerTypes.VoltageRegulation,
+                                     TapChangerTypes.Symmetrical, TapChangerTypes.Asymmetrical])
+@pytest.mark.parametrize('table', [NO_TABLE, TABLE, SQUARE_TABLE, OFFSET_TABLE],
+                         ids=['no_table', 'table', 'square', 'offset'])
+@pytest.mark.parametrize('hv,lv,hv_at_from', [(110.0, 20.0, True), (115.0, 21.0, True), (115.0, 21.0, False)])
+def test_two_windings_at_every_tap(tc_type: TapChangerTypes, table: Tuple[np.ndarray, np.ndarray], hv: float,
+                                   lv: float, hv_at_from: bool) -> None:
+    """
+    The impedance is that of the main position and the ratio is the rated one, with the taps on either side.
+
+    5.3.1: "Operational data and the load of consumers, tap-changer position of transformers, excitation of
+    generators, and so on, are dispensable".
+    """
+    z_main = complex(0.005 * table[0][2], 0.12 * table[1][2])
+    for position in range(5):
+        grid = tapped_grid(hv=hv, lv=lv, hv_at_from=hv_at_from)
+        set_tap(grid.transformers2w[0], position, table, tc_type)
+        assert_tapped(run(grid), z_t=z_main, hv=hv, lv=lv)
+
+
+@pytest.mark.parametrize('table', [NO_TABLE, TABLE, SQUARE_TABLE, OFFSET_TABLE],
+                         ids=['no_table', 'table', 'square', 'offset'])
+@pytest.mark.parametrize('tapped', [0, 1, 2])
+def test_three_windings_at_every_tap(table: Tuple[np.ndarray, np.ndarray], tapped: int) -> None:
+    """A tap changer in each winding in turn, with sources at two terminals and faults at the three."""
+    star = [0.01 + 0.22j, 0.002 + 0.02j, 0.008 + 0.14j]
+    z_main = list(star)
+    z_main[tapped] = complex(star[tapped].real * table[0][2], star[tapped].imag * table[1][2])
+    z_a, z_c = 0.001 + 0.01j, 0.02 + 0.5j
+    path_a, path_c = z_a + z_main[0], z_c + z_main[2]
+    through = z_main[0] + z_main[2]
+    expected = [z_a * (through + z_c) / (z_a + through + z_c),
+                z_main[1] + path_a * path_c / (path_a + path_c),
+                z_c * (through + z_a) / (z_a + through + z_c)]
+
+    for position in range(5):
+        grid = vg.MultiCircuit(Sbase=SBASE)
+        buses = [grid.add_bus(vg.Bus(name=name, Vnom=v)) for name, v in (('A', 110.0), ('B', 33.0), ('C', 10.0))]
+        grid.add_generator(buses[0], vg.Generator(name='GA', r1=z_a.real, x1=z_a.imag))
+        grid.add_generator(buses[2], vg.Generator(name='GC', r1=z_c.real, x1=z_c.imag))
+        elm = vg.Transformer3W(name='T3', bus1=buses[0], bus2=buses[1], bus3=buses[2], V1=110.0, V2=33.0, V3=10.0)
+        elm.fill_from_star(*(z.real for z in star), *(z.imag for z in star))
+        windings = (elm.winding1, elm.winding2, elm.winding3)
+        for winding in windings:
+            winding.X0 = 0.1  # the driver compiles the three-phase model
+        set_tap(windings[tapped], position, table)
+        grid.add_transformer3w(elm)
+        for bus in buses:
+            add_iec_fault(grid, bus)
+        driver = run(grid)
+        for event, bus in enumerate(buses):
+            assert_current(driver, bus=grid.buses.index(bus), event=event, un=bus.Vnom,
+                           zk=expected[event] * bus.Vnom ** 2 / SBASE)
+
+
+@pytest.mark.parametrize('tc_type', [TapChangerTypes.VoltageRegulation, TapChangerTypes.Asymmetrical])
+def test_parallel_transformers_on_different_taps(tc_type: TapChangerTypes) -> None:
+    """Their present ratios, different in module or in angle, close no loop: both have the rated one."""
+    grid = tapped_grid()
+    first = grid.transformers2w[0]
+    second = vg.Transformer2W(bus_from=first.bus_from, bus_to=first.bus_to, name='T2', HV=110.0, LV=20.0,
+                              nominal_power=50.0, r=0.01, x=0.3)
+    grid.add_transformer2w(second)
+    set_tap(first, 0, TABLE, tc_type)
+    set_tap(second, 4, TABLE, tc_type)
+    z1, z2 = 0.005 + 0.12j, 0.01 + 0.3j
+    assert_tapped(run(grid), z_t=z1 * z2 / (z1 + z2))
+
+
+@pytest.mark.parametrize('table,computed', [(NO_TABLE, True), ((np.full(5, 1.2), np.full(5, 1.1)), True),
+                                            (TABLE, False), ((np.ones(5), TABLE[1]), False)],
+                         ids=['no_table', 'constant', 'table', 'only_x'])
+@pytest.mark.parametrize('unknown', ['below', 'above', 'module', 'angle'])
+def test_unknown_main_position(unknown: str, table: Tuple[np.ndarray, np.ndarray], computed: bool) -> None:
+    """
+    Main position out of the table, or with a ratio that is not the rated one. It matters only if the impedance
+    depends on the tap; the ratio is always the rated one. Another part of the network is still computed.
+    """
+    grid = tapped_grid()
+    alone = grid.add_bus(vg.Bus(name='Alone', Vnom=10.0))
+    grid.add_generator(alone, vg.Generator(name='G3', r1=0.0, x1=0.5))
+    add_iec_fault(grid, alone)
+    elm = grid.transformers2w[0]
+    set_tap(elm, 3, table, neutral={'below': -1, 'above': 5}.get(unknown, 2))
+    if unknown in ('module', 'angle'):
+        assert elm.tap_changer.set_tap_module_phase_values(
+            tap_modules=np.linspace(1.0, 1.2, 5) if unknown == 'module' else np.ones(5),
+            tap_phases=np.linspace(0.0, 0.2, 5) if unknown == 'angle' else np.zeros(5))
+    driver = run(grid)
+
+    if computed:
+        assert_tapped(driver, z_t=complex(0.005 * table[0][0], 0.12 * table[1][0]))
+    else:
+        for event in (0, 1):
+            assert_not_computed(driver, event, 'without a known main position')
+        assert [entry.value for entry in driver.logger.entries if 'main position' in entry.msg] == ['T', 'T']
+    assert_current(driver, bus=2, event=2, un=10.0, zk=0.5j)
+
+
+def test_rounded_ratio_at_the_main_position() -> None:
+    """A table rounded to four decimals still has its main position."""
+    grid = tapped_grid()
+    set_tap(grid.transformers2w[0], 4, TABLE)
+    assert grid.transformers2w[0].tap_changer.set_tap_module_phase_values(
+        tap_modules=np.array([0.9, 0.95, 1.0001, 1.05, 1.1]), tap_phases=np.zeros(5))
+    assert_tapped(run(grid), z_t=0.005 + 0.12j)
+
+
+def test_transformer_out_of_service_needs_no_main_position() -> None:
+    """Only the transformers in service can refuse a fault."""
+    grid = tapped_grid()
+    elm = vg.Transformer2W(bus_from=grid.buses[0], bus_to=grid.buses[1], name='Off', HV=110.0, LV=20.0,
+                           nominal_power=50.0, r=0.01, x=0.3, active=False)
+    grid.add_transformer2w(elm)
+    set_tap(elm, 3, TABLE, neutral=-1)
+    driver = run(grid)
+    assert_tapped(driver, z_t=0.005 + 0.12j)
+    assert not driver.logger.has_errors()
+
+
+@pytest.mark.parametrize('zero_at,position,reason', [(4, 4, 'none at the present tap'), (4, 3, None),
+                                                     (2, 1, 'branches without impedance')])
+def test_factor_of_zero(zero_at: int, position: int, reason: str | None) -> None:
+    """
+    VeraGrid merges the buses of a transformer with a factor of 0 at the present tap. Its impedance in main
+    position is not 0: the fault is not computed, and no other message blames the transformer's data.
+    """
+    table = np.ones(5)
+    table[zero_at] = 0.0
+    grid = tapped_grid()
+    set_tap(grid.transformers2w[0], position, (table, table))
+    driver = run(grid)
+    if reason is None:
+        assert_tapped(driver, z_t=0.005 + 0.12j)
+    else:
+        for event in (0, 1):
+            assert_not_computed(driver, event, reason)
+        assert not any('declared reducible' in entry.msg or 'is lost' in entry.msg for entry in driver.logger.entries)
+
+
+@pytest.mark.parametrize('apply_temperature', [True, False])
+@pytest.mark.parametrize('tolerance_mode,tolerance', [(BranchImpedanceMode.Specified, 1.0),
+                                                      (BranchImpedanceMode.Lower, 0.9),
+                                                      (BranchImpedanceMode.Upper, 1.1)])
+def test_transformer_resistance_is_the_rated_one(apply_temperature: bool, tolerance_mode: BranchImpedanceMode,
+                                                 tolerance: float) -> None:
+    """No operating temperature: 7.1.2 f) gives one only for lines. The tolerance option is still applied."""
+    grid = tapped_grid(temp_base=20.0, temp_oper=90.0, alpha=0.004, tolerance=10.0)
+    set_tap(grid.transformers2w[0], 0, TABLE)
+    driver = run(grid, pf_options=vg.PowerFlowOptions(apply_temperature_correction=apply_temperature,
+                                                      branch_impedance_tolerance_mode=tolerance_mode))
+    assert_tapped(driver, z_t=0.005 * tolerance + 0.12j)
+
+
+def test_main_position_does_not_reach_the_other_methods() -> None:
+    """In a mixed run the sequences method keeps the present tap, and the compiled circuit is not modified."""
+    options = vg.PowerFlowOptions()
+    grid = tapped_grid()
+    set_tap(grid.transformers2w[0], 4, TABLE)
+    pf = vg.power_flow(grid, options)
+    iec_events = list(grid.short_circuit_event)
+    grid.short_circuit_event.clear()
+    grid.add_short_circuit_event(vg.ShortCircuitEvent(device=grid.buses[1], method=MethodShortCircuit.sequences))
+    alone = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None)
+    alone.run()
+
+    # the IEC 60909 events go first
+    grid.short_circuit_event[:0] = iec_events
+    compiled = compile_numerical_circuit_at(grid, t_idx=None, scn_idx=0, fill_three_phase=True)
+    before = compiled.passive_branch_data.R.copy(), compiled.passive_branch_data.X.copy()
+    for numerical_circuit in (None, compiled):
+        mixed = vg.ShortCircuitDriver(grid, vg.ShortCircuitOptions(), options, pf, None,
+                                      numerical_circuit=numerical_circuit)
+        mixed.run()
+        assert_tapped(mixed, z_t=0.005 + 0.12j)
+        for name in ('ICurrent', 'SCpower', 'voltage1', 'Sf1', 'If1', 'losses1'):
+            np.testing.assert_array_equal(getattr(mixed.results, name)[:, 2], getattr(alone.results, name)[:, 0])
+    np.testing.assert_array_equal(compiled.passive_branch_data.R, before[0])
+    np.testing.assert_array_equal(compiled.passive_branch_data.X, before[1])
