@@ -365,10 +365,10 @@ class TypTr4(DGSElement):
         DgsProperty('phitr_l2', 'r', 'Phase Shift LV2 in deg', py_name='phitr_l2'),
         DgsProperty('phitr_l3', 'r', 'Phase Shift LV3 in deg', py_name='phitr_l3'),
 
-        DgsProperty('oltc_h0', 'i', 'OLTC Available HV', py_name='oltc_h0'),
-        DgsProperty('oltc_l1', 'i', 'OLTC Available LV1', py_name='oltc_l1'),
-        DgsProperty('oltc_l2', 'i', 'OLTC Available LV2', py_name='oltc_l2'),
-        DgsProperty('oltc_l3', 'i', 'OLTC Available LV3', py_name='oltc_l3'),
+        DgsExactOptionalProperty('oltc_h0', 'i', 'OLTC Available HV', py_name='oltc_h0', optional=True),
+        DgsExactOptionalProperty('oltc_l1', 'i', 'OLTC Available LV1', py_name='oltc_l1', optional=True),
+        DgsExactOptionalProperty('oltc_l2', 'i', 'OLTC Available LV2', py_name='oltc_l2', optional=True),
+        DgsExactOptionalProperty('oltc_l3', 'i', 'OLTC Available LV3', py_name='oltc_l3', optional=True),
 
         DgsProperty('uk0_h0l1', 'r', 'Zero Sequence Short-Circuit Voltage HV-LV1 in percent', py_name='uk0_h0l1'),
         DgsProperty('uk0_h0l2', 'r', 'Zero Sequence Short-Circuit Voltage HV-LV2 in percent', py_name='uk0_h0l2'),
@@ -662,10 +662,10 @@ class TypTr4(DGSElement):
         self.phitr_l2: float = 0.0
         self.phitr_l3: float = 0.0
 
-        self.oltc_h0: int = 0
-        self.oltc_l1: int = 0
-        self.oltc_l2: int = 0
-        self.oltc_l3: int = 0
+        self.oltc_h0: int | None = None
+        self.oltc_l1: int | None = None
+        self.oltc_l2: int | None = None
+        self.oltc_l3: int | None = None
 
         self.uk0_h0l1: float = 0.0
         self.uk0_h0l2: float = 0.0

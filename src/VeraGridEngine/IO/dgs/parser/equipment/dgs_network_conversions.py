@@ -37,7 +37,7 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from typing import Tuple, Dict, List
 
-from VeraGridEngine.enumerations import SwitchGraphicType, TapChangerTypes, TapModuleControl, WindingType, GeneratorControlMode, StaticGeneratorControlMode, BusGraphicType, ShuntConnectionType
+from VeraGridEngine.enumerations import SwitchGraphicType, TapChangerSwitching, TapChangerTypes, TapModuleControl, WindingType, GeneratorControlMode, StaticGeneratorControlMode, BusGraphicType, ShuntConnectionType
 
 import VeraGridEngine.Devices as dev
 
@@ -46,6 +46,7 @@ from VeraGridEngine.Devices.Branches.wire import Wire
 from VeraGridEngine.Devices.Branches.overhead_line_type import OverheadLineType, WireInTower
 
 from VeraGridEngine.basic_structures import Logger
+from VeraGridEngine.IO.base.short_circuit_data import get_tap_changer_switching, set_neutral_impedance
 
 
 
@@ -885,6 +886,50 @@ def _convert_pf_tr2_connection(code: str) -> WindingType | None:
         return None
 
 
+def _get_pf_tap_switching(oltc: int | None, total_positions: int) -> TapChangerSwitching:
+    """
+    Get when the taps of a changer can be moved.
+
+    :param oltc: On-load tap changer flag of the type, None when the file has none.
+    :param total_positions: Number of positions: with one or none there is no changer.
+    :return: TapChangerSwitching.
+    """
+    if oltc is None or total_positions <= 1:
+        return get_tap_changer_switching(on_load=None)
+    else:
+        return get_tap_changer_switching(on_load=oltc != 0)
+
+
+def _set_pf_winding_neutral(transformer: dev.Transformer2W, at_from: bool, pf_connection_code: str,
+                            flags: Tuple[int | None, ...], neutral_bus: str | None,
+                            r: float | None, x: float | None, logger: Logger) -> None:
+    """
+    Set the internal grounding impedance of a winding, in Ohm of its side.
+
+    Only a star or a zigzag with its neutral out (YN or ZN) earthed inside the transformer has it.
+
+    Interpretation: any flag other than 0 means that the winding has no internal earthing of its own, so its neutral is
+    left without data. With parallel units, the impedance is that of each unit, as the rest of the element's data.
+
+    :param transformer: Transformer or winding to fill.
+    :param at_from: Is the winding at the from side?
+    :param pf_connection_code: Connection code of the winding.
+    :param flags: Star point not connected, neutral point not earthed, neutral at a terminal and autotransformer, which
+                  shares one neutral between two windings. 0 for none, None when the file does not say.
+    :param neutral_bus: Reference to the terminal of the neutral, if any.
+    :param r: Resistance, None when the file has none.
+    :param x: Reactance, None when the file has none.
+    :param logger: Logger.
+    """
+    is_earthed: bool = (str(pf_connection_code).strip().upper() in ("YN", "ZN")
+                        and all(flag in (None, 0) for flag in flags) and not ref_id(neutral_bus))
+    if is_earthed:
+        set_neutral_impedance(device=transformer, r_name="Rn_f" if at_from else "Rn_t",
+                              x_name="Xn_f" if at_from else "Xn_t", r=r, x=x, logger=logger)
+    else:
+        pass
+
+
 def get_tap_dependent_impedance_factors(typtr2: TypTr2, total_positions: int) -> Tuple[np.ndarray, np.ndarray]:
     """
     Get the resistance and reactance multipliers of every tap position of a two-winding transformer type.
@@ -935,6 +980,7 @@ def convert_dgs_to_transformer_type(typtr2: TypTr2) -> dev.TransformerType:
     :param typtr2: typtr2 parameter.
     :return: Function result.
     """
+    total_positions: int = max(1, int(typtr2.ntpmx) - int(typtr2.ntpmn) + 1)
     tpe = dev.TransformerType(hv_nominal_voltage=float(typtr2.utrn_h),
                               lv_nominal_voltage=float(typtr2.utrn_l),
                               nominal_power=float(typtr2.strn),
@@ -944,12 +990,17 @@ def convert_dgs_to_transformer_type(typtr2: TypTr2) -> dev.TransformerType:
                               short_circuit_voltage=float(typtr2.uktr),
                               gr_hv1=0.5,
                               gx_hv1=0.5,
-                              total_positions=max(1, int(typtr2.ntpmx) - int(typtr2.ntpmn) + 1),
+                              total_positions=total_positions,
                               neutral_position=max(0, int(typtr2.nntap0) - int(typtr2.ntpmn)),
                               dV=float(typtr2.dutap) / 100.0,
                               asymmetry_angle=float(typtr2.phitr),
                               tc_type=get_transformer_tap_changer_type(typtr2=typtr2),
                               name=typtr2.loc_name)
+
+    if int(typtr2.itapch) != 0:
+        tpe.tc_switching = _get_pf_tap_switching(oltc=typtr2.oltc, total_positions=total_positions)
+    else:
+        pass
 
     conn_hv = _convert_pf_tr2_connection(typtr2.tr2cn_h)
     conn_lv = _convert_pf_tr2_connection(typtr2.tr2cn_l)
@@ -1175,6 +1226,7 @@ def _apply_tr3_winding_tap_data(
         maximum_position: int,
         step_percent: float,
         phase_angle_deg: float,
+        oltc: int | None,
 ) -> None:
     """
     Apply tr3 winding tap data.
@@ -1186,6 +1238,7 @@ def _apply_tr3_winding_tap_data(
     :param maximum_position: maximum_position parameter.
     :param step_percent: step_percent parameter.
     :param phase_angle_deg: phase_angle_deg parameter.
+    :param oltc: On-load tap changer flag, None when the file has none.
     :return: Function result.
     """
     total_positions = int(maximum_position) - int(minimum_position) + 1
@@ -1205,6 +1258,7 @@ def _apply_tr3_winding_tap_data(
         pass
 
     winding.tap_changer.total_positions = int(total_positions)
+    winding.tap_changer.switching = _get_pf_tap_switching(oltc=oltc, total_positions=int(total_positions))
     winding.tap_changer.neutral_position = max(0, int(neutral_position) - int(minimum_position))
     winding.tap_changer.dV = float(step_percent) / 100.0
     winding.tap_changer.asymmetry_angle = float(phase_angle_deg)
@@ -1538,6 +1592,7 @@ def _apply_tr4_winding_tap_data(
         maximum_positions: Tuple[int, int, int, int],
         step_percents: Tuple[float, float, float, float],
         phase_angle_degs: Tuple[float, float, float, float],
+        oltcs: Tuple[int | None, int | None, int | None, int | None],
 ) -> None:
     """
     Apply tr4 winding tap data.
@@ -1549,6 +1604,7 @@ def _apply_tr4_winding_tap_data(
     :param maximum_positions: Maximum tap positions for h0, l1, l2 and l3.
     :param step_percents: Tap step percentages for h0, l1, l2 and l3.
     :param phase_angle_degs: Tap phase angles in degrees for h0, l1, l2 and l3.
+    :param oltcs: On-load tap changer flags for h0, l1, l2 and l3, None when the file has none.
     :return: None.
     """
     for winding_index in range(4):
@@ -1576,6 +1632,8 @@ def _apply_tr4_winding_tap_data(
                 pass
 
             winding.tap_changer.total_positions = total_positions
+            winding.tap_changer.switching = _get_pf_tap_switching(oltc=oltcs[winding_index],
+                                                                  total_positions=total_positions)
             winding.tap_changer.neutral_position = max(0, neutral_position - minimum_position)
             winding.tap_changer.dV = step_percent / 100.0
             winding.tap_changer.asymmetry_angle = phase_angle_deg
@@ -1734,6 +1792,15 @@ def convert_dgs_to_transformer(tr2: ElmTr2,
     trafo.apply_template(obj=template, Sbase=baseMVA, logger=logger)
     trafo.vector_group_number = int(round(float(typtr2_raw.nt2ag))) % 12
     trafo.rate = float(trafo.rate) * float(tr2.ratfac)
+
+    # Each neutral goes with its winding, to the side where the template put the connection of that winding
+    _, _, hv_at_from = trafo.get_from_to_nominal_voltages()
+    _set_pf_winding_neutral(transformer=trafo, at_from=hv_at_from, pf_connection_code=typtr2_raw.tr2cn_h,
+                            flags=(tr2.cgnd_h, tr2.ignd_h, tr2.iintgnd, tr2.i_auto), neutral_bus=tr2.bushvn,
+                            r=tr2.re0tr_h, x=tr2.xe0tr_h, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo, at_from=not hv_at_from, pf_connection_code=typtr2_raw.tr2cn_l,
+                            flags=(tr2.cgnd_l, tr2.ignd_l, tr2.iintgnd, tr2.i_auto), neutral_bus=tr2.buslvn,
+                            r=tr2.re0tr_l, x=tr2.xe0tr_l, logger=logger)
 
     #   - TypTr2.dutap   : tap step in percent (%)
     #   - TypTr2.nntap0  : neutral position (integer)
@@ -2102,7 +2169,8 @@ def convert_dgs_to_transformer3w(tr3: ElmTr3,
         minimum_position=int(template.n3tmn_h),
         maximum_position=int(template.n3tmx_h),
         step_percent=float(template.du3tp_h),
-        phase_angle_deg=float(template.ph3tr_h)
+        phase_angle_deg=float(template.ph3tr_h),
+        oltc=template.oltc_h
     )
     _apply_tr3_winding_tap_data(
         winding=trafo3w.winding2,
@@ -2111,7 +2179,8 @@ def convert_dgs_to_transformer3w(tr3: ElmTr3,
         minimum_position=int(template.n3tmn_m),
         maximum_position=int(template.n3tmx_m),
         step_percent=float(template.du3tp_m),
-        phase_angle_deg=float(template.ph3tr_m)
+        phase_angle_deg=float(template.ph3tr_m),
+        oltc=template.oltc_m
     )
     _apply_tr3_winding_tap_data(
         winding=trafo3w.winding3,
@@ -2120,7 +2189,8 @@ def convert_dgs_to_transformer3w(tr3: ElmTr3,
         minimum_position=int(template.n3tmn_l),
         maximum_position=int(template.n3tmx_l),
         step_percent=float(template.du3tp_l),
-        phase_angle_deg=float(template.ph3tr_l)
+        phase_angle_deg=float(template.ph3tr_l),
+        oltc=template.oltc_l
     )
 
     _apply_tr3_winding_connection_data(
@@ -2138,6 +2208,17 @@ def convert_dgs_to_transformer3w(tr3: ElmTr3,
         pf_connection_code=str(template.tr3cn_l),
         pf_vector_group_angle=float(template.nt3ag_l)
     )
+
+    # The external side of a winding is its from side
+    _set_pf_winding_neutral(transformer=trafo3w.winding1, at_from=True, pf_connection_code=template.tr3cn_h,
+                            flags=(tr3.cgnd_h, tr3.ignd_h, tr3.iintgnd, tr3.i_auto_hl), neutral_bus=tr3.bushvn,
+                            r=tr3.re0h, x=tr3.xe0h, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo3w.winding2, at_from=True, pf_connection_code=template.tr3cn_m,
+                            flags=(tr3.cgnd_m, tr3.ignd_m, tr3.iintgnd, tr3.i_auto_hl), neutral_bus=tr3.busmvn,
+                            r=tr3.re0m, x=tr3.xe0m, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo3w.winding3, at_from=True, pf_connection_code=template.tr3cn_l,
+                            flags=(tr3.cgnd_l, tr3.ignd_l, tr3.iintgnd, tr3.i_auto_hl), neutral_bus=tr3.buslvn,
+                            r=tr3.re0l, x=tr3.xe0l, logger=logger)
 
     hv_closed, mv_closed, lv_closed = get_tr3_winding_closed_states(
         tr3_id=tr3.ID,
@@ -2365,7 +2446,27 @@ def convert_dgs_to_transformer4w(tr4: ElmTr4,
             template.phitr_l2,
             template.phitr_l3,
         ),
+        oltcs=(
+            template.oltc_h0,
+            template.oltc_l1,
+            template.oltc_l2,
+            template.oltc_l3,
+        ),
     )
+
+    # The external side of a winding is its from side
+    _set_pf_winding_neutral(transformer=trafo4w.windings[0], at_from=True, pf_connection_code=template.trcon_h0,
+                            flags=(tr4.cgnd_hv0, tr4.ignd_hv0, template.i_auto), neutral_bus=None,
+                            r=tr4.re0hv0, x=tr4.xe0hv0, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo4w.windings[1], at_from=True, pf_connection_code=template.trcon_l1,
+                            flags=(tr4.cgnd_lv1, tr4.ignd_lv1, template.i_auto), neutral_bus=None,
+                            r=tr4.re0lv1, x=tr4.xe0lv1, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo4w.windings[2], at_from=True, pf_connection_code=template.trcon_l2,
+                            flags=(tr4.cgnd_lv2, tr4.ignd_lv2, template.i_auto), neutral_bus=None,
+                            r=tr4.re0lv2, x=tr4.xe0lv2, logger=logger)
+    _set_pf_winding_neutral(transformer=trafo4w.windings[3], at_from=True, pf_connection_code=template.trcon_l3,
+                            flags=(tr4.cgnd_lv3, tr4.ignd_lv3, template.i_auto), neutral_bus=None,
+                            r=tr4.re0lv3, x=tr4.xe0lv3, logger=logger)
 
     return trafo4w
 

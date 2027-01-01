@@ -5,7 +5,7 @@
 from __future__ import annotations
 from typing import Tuple, List
 
-from VeraGridEngine.IO.dgs.devices._parsing import split_dgs_line
+from VeraGridEngine.IO.dgs.devices._parsing import dgs_get, split_dgs_line
 from VeraGridEngine.IO.dgs.devices.base.dgselement import DGSElement
 from VeraGridEngine.IO.dgs.devices.base.dgsproperty import DgsProperty
 from VeraGridEngine.IO.dgs.devices.branches.elmbranch import ElmBranch
@@ -573,6 +573,7 @@ class DgsCircuit:
         "events",
         "unmapped_objects",
         "unknown_class_row_counts",
+        "unreadable_cells",
         "pfd_external_references",
         "pfd_resolved_external_references",
         "simulation_event_folders",
@@ -1455,6 +1456,18 @@ class DgsCircuit:
         cls.element_type: cls for cls in _ELEMENT_CLASSES
     }
 
+    # Fields of the IEC 60909 data of the devices: when their text is not a number, the importer reports it.
+    SHORT_CIRCUIT_FIELDS: Dict[Type[DGSElement], Tuple[str, ...]] = {
+        TypSym: ("ugn", "cosn", "xdsss", "rstr"),
+        ElmSym: ("resy", "xesy"),
+        TypTr2: ("oltc",),
+        TypTr3: ("oltc_h", "oltc_m", "oltc_l"),
+        TypTr4: ("oltc_h0", "oltc_l1", "oltc_l2", "oltc_l3"),
+        ElmTr2: ("re0tr_h", "xe0tr_h", "re0tr_l", "xe0tr_l"),
+        ElmTr3: ("re0h", "xe0h", "re0m", "xe0m", "re0l", "xe0l"),
+        ElmTr4: ("re0hv0", "xe0hv0", "re0lv1", "xe0lv1", "re0lv2", "xe0lv2", "re0lv3", "xe0lv3"),
+    }
+
     def __init__(self) -> None:
         """Allocate independent source collections.
 
@@ -1466,6 +1479,8 @@ class DgsCircuit:
         self.unmapped_objects: List[DgsUnmappedObject] = list()
         # DGS class name -> number of rows dropped because the class has no element model.
         self.unknown_class_row_counts: Dict[str, int] = dict()
+        # (DGS class, element name, field, text) of each short-circuit datum whose text is not a number.
+        self.unreadable_cells: List[Tuple[str, str, str, str]] = list()
         self.pfd_external_references: Dict[str, str] = dict()
         self.pfd_resolved_external_references: set[str] = set()
         self.simulation_event_folders: set[str] = set()
@@ -2488,6 +2503,13 @@ class DgsCircuit:
                         obj = current_cls.parse_line(line=line, header_map=header_map)
 
                         if obj is not None:
+                            for field_name in self.SHORT_CIRCUIT_FIELDS.get(current_cls, ()):
+                                raw: str | None = dgs_get(record_parts, header_map, field_name)
+                                if raw is not None and current_cls.properties[field_name].is_unreadable(raw):
+                                    self.unreadable_cells.append(
+                                        (normalized_element_type, obj.loc_name, field_name, raw))
+                                else:
+                                    pass
                             if isinstance(obj, ElmSind):
                                 if header_map is not None:
                                     # Preserve whether the source declared the

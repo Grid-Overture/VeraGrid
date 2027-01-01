@@ -161,6 +161,10 @@ def dgs_to_circuit(path: str,
     else:
         pass
 
+    for class_name, element_name, field_name, text in dgs_grid.unreadable_cells:
+        logger.add_warning("Short-circuit datum is not a number, read as if the file did not have it",
+                           device=element_name, device_class=class_name, device_property=field_name, value=text)
+
     # A direct conversion without a diagnostic sink must not silently return
     # a network missing a nonideal DC source. FileOpen supplies its logger and
     # can instead report each omitted device while retaining supported rows.

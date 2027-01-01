@@ -4,12 +4,15 @@
 # SPDX-License-Identifier: MPL-2.0
 from __future__ import annotations
 
+from typing import List
+
 from VeraGridEngine.IO.dgs.devices.base.dgsexactoptionalproperty import DgsExactOptionalProperty
 from VeraGridEngine.IO.dgs.devices.base.dgsproperty import DgsProperty
 
 
 
 from VeraGridEngine.IO.dgs.devices.base.dgselement import DGSElement
+from VeraGridEngine.IO.dgs.devices._parsing import dgs_get, split_dgs_line
 
 
 
@@ -94,6 +97,9 @@ class ElmTr3(DGSElement):
         "ignd_h",
         "ignd_m",
         "ignd_l",
+        "cgnd_h",
+        "cgnd_m",
+        "cgnd_l",
         "iintgnd",
         "i_neuthv",
         "i_neutmv",
@@ -572,6 +578,9 @@ class ElmTr3(DGSElement):
         self.ignd_h: int | None = None
         self.ignd_m: int | None = None
         self.ignd_l: int | None = None
+        self.cgnd_h: int | None = None
+        self.cgnd_m: int | None = None
+        self.cgnd_l: int | None = None
         self.iintgnd: int | None = None
         self.i_neuthv: int | None = None
         self.i_neutmv: int | None = None
@@ -729,3 +738,20 @@ class ElmTr3(DGSElement):
         self.pRating_m: str | None = None
         self.pRating_l: str | None = None
         self.pMeteo: str | None = None
+
+    @classmethod
+    def parse_line(cls, line: str, header_map: dict[str, int]) -> "ElmTr3":
+        """Read the element, plus its star-point flags, which are read only and not written back to DGS.
+
+        :param line: Raw DGS line.
+        :param header_map: Column index by header name.
+        :return: Parsed transformer.
+        """
+        obj: ElmTr3 = super().parse_line(line, header_map)
+        parts: List[str] = split_dgs_line(line)
+        flag: DgsProperty = DgsProperty("cgnd", "i", "Star point: 0 connected, 1 not connected", py_name="cgnd",
+                                        optional=True)
+        obj.cgnd_h = flag.parse(dgs_get(parts, header_map, "cgnd_h"))
+        obj.cgnd_m = flag.parse(dgs_get(parts, header_map, "cgnd_m"))
+        obj.cgnd_l = flag.parse(dgs_get(parts, header_map, "cgnd_l"))
+        return obj

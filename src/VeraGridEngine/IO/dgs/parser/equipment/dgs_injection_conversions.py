@@ -45,6 +45,8 @@ import VeraGridEngine.Devices as dev
 
 
 from VeraGridEngine.basic_structures import Logger
+from VeraGridEngine.IO.base.short_circuit_data import (set_machine_neutral_in_total, set_machine_value,
+                                                       set_neutral_impedance)
 
 from VeraGridEngine.IO.dgs.parser.equipment.dgs_shunt_admittance import DgsShuntTopology, get_elmshnt_step_admittance
 
@@ -987,6 +989,27 @@ def _interpret_pu_limit(value: float,
     return v
 
 
+def _set_machine_short_circuit_data(gen: dev.Generator, typsym: TypSym, logger: Logger) -> None:
+    """
+    Set the IEC 60909 data that the type of a synchronous machine carries.
+
+    :param gen: Generator to fill.
+    :param typsym: Synchronous machine type.
+    :param logger: Logger.
+    """
+    set_machine_value(machine=gen, prop_name='Vnom', value=typsym.ugn, logger=logger)
+    set_machine_value(machine=gen, prop_name='Pfnom', value=typsym.cosn, logger=logger, maximum=1.0)
+
+    # xdsss is the saturated one and xdss the unsaturated one, both in p.u. of the machine
+    set_machine_value(machine=gen, prop_name='Xdpp', value=typsym.xdsss, logger=logger)
+
+    if typsym.rstr_is_given and typsym.ugn > 0.0 and typsym.sgn > 0.0:
+        set_machine_value(machine=gen, prop_name='Rg', value=typsym.rstr * typsym.ugn ** 2 / typsym.sgn,
+                          logger=logger, zero_is_data=True)
+    else:
+        pass
+
+
 def convert_dgs_to_generator(elmsym: ElmSym,
                              stacubic_dict: Dict[str, List[int]],
                              buses: List[dev.Bus],
@@ -1210,13 +1233,20 @@ def convert_dgs_to_generator(elmsym: ElmSym,
                     # Neutral current is 3*I0; PF grounding impedances are in ohms.
                     gen.R0 += 3.0 * elmsym.resy * baseMVA / bus.Vnom ** 2
                     gen.X0 += 3.0 * elmsym.xesy * baseMVA / bus.Vnom ** 2
+                    set_machine_neutral_in_total(machine=gen, r=elmsym.resy, x=elmsym.xesy, logger=logger)
                 else:
-                    pass
+                    # R0 and X0 do not have the neutral here
+                    set_neutral_impedance(device=gen, r_name='Rn', x_name='Xn', r=elmsym.resy, x=elmsym.xesy,
+                                          logger=logger)
         elif typsym.nslty is None:
             logger.add_warning('Generator connection was not exported; retaining the legacy grounded connection',
                                device=name, device_class='ElmSym')
         else:
             raise ValueError('Unsupported synchronous generator connection: ' + name)
+
+        _set_machine_short_circuit_data(gen=gen, typsym=typsym, logger=logger)
+    else:
+        pass
 
     apply_cubicle_switch_state(device=gen, element_id=elmsym.ID,
                                cubics_by_objid=cubics_by_objid, switch_by_cubic_id=switch_by_cubic_id)

@@ -255,7 +255,7 @@ def test_conn_alone_says_whether_the_neutral_is_earthed(tmp_path: Path,
 
 
 def test_dgs_import_keeps_the_neutral_in_the_total() -> None:
-    """The DGS importer adds 3·Zn to R0 and X0, so it leaves Rn and Xn at "no data"."""
+    """The DGS importer adds 3·Zn to R0 and X0, so it leaves Rn and Xn at "no data", unless the earth is solid."""
     bus = vg.Bus(name='LV', Vnom=10.0)
     original = vg.Generator(name='G', P=10.0, Snom=50.0, Qmin=-20.0, Qmax=20.0,
                             r1=0.01, x1=0.2, r0=0.01, x0=0.1, r2=0.01, x2=0.2)
@@ -274,8 +274,8 @@ def test_dgs_import_keeps_the_neutral_in_the_total() -> None:
     assert earthed.conn == ShuntConnectionType.GroundedStar
     assert earthed.R0 - solid.R0 == pytest.approx(6.0)
     assert earthed.X0 - solid.X0 == pytest.approx(1.5)
-    for generator in (solid, earthed):
-        assert (generator.Rn, generator.Xn) == (1e-20, 1e-20)
+    assert (solid.Rn, solid.Xn) == (0.0, 0.0)
+    assert (earthed.Rn, earthed.Xn) == (1e-20, 1e-20)
 
 
 def test_file_without_the_data_opens_with_the_defaults(tmp_path: Path) -> None:

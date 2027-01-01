@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 
 
 from VeraGridEngine.IO.dgs.devices.base.dgselement import DGSElement
-from VeraGridEngine.IO.dgs.devices._parsing import parse_dgs_bounded_float_vector, parse_dgs_float_vector, split_dgs_line
+from VeraGridEngine.IO.dgs.devices._parsing import dgs_get, parse_dgs_bounded_float_vector, parse_dgs_float_vector, split_dgs_line
 
 
 
@@ -19,7 +19,7 @@ class TypSym(DGSElement):
     pfd_vector_names = ('curTab', 'xlTab', 'satv', 'satse', 'satvq', 'satseq')
     __slots__ = (
         "ID", "loc_name", "fold_id", "sgn", "ugn", "cosn", "xd", "xq", "model_inp",
-        "xdsss", "xstr", "rstr", "xdsat", "satur", "sg10", "sg12",
+        "xdsss", "xstr", "rstr", "rstr_is_given", "xdsat", "satur", "sg10", "sg12",
         "sg10q", "sg12q", "isat", "isat_salient", "iusesat",
         "speed_variation_mode", "saturation_smoothing_factor",
         "saturation_voltage_points", "saturation_excitation_points",
@@ -335,6 +335,8 @@ class TypSym(DGSElement):
         # saturated subtransient reactance ``xdsss``.
         self.xstr: float | None = None
         self.rstr: float = 0.0
+        # False when the file does not give rstr, which then reads as 0.
+        self.rstr_is_given: bool = True
         self.xdsat: float = 0.0
         self.satur: int = 0
         self.sg10: float | None = None
@@ -482,6 +484,9 @@ class TypSym(DGSElement):
         """
         parts: List[str] = split_dgs_line(line)
         obj: TypSym = super().parse_line(line, header_map)
+        stator_resistance: DgsProperty = DgsProperty('rstr', 'r', 'Stator resistance', py_name='rstr',
+                                                     optional=True)
+        obj.rstr_is_given = stator_resistance.parse(dgs_get(parts, header_map, 'rstr')) is not None
         # Retain aligned flux/excitation point pairs.  Empty vector positions
         # are significant because compacting one side corrupts the curve.
         obj.saturation_voltage_points = parse_dgs_float_vector(parts, header_map, 'satv')
