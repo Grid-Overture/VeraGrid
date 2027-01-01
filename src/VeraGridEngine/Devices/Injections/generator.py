@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import numpy as np
-from typing import Union, Tuple, List, TYPE_CHECKING
+from typing import Union, Tuple, List
 
 from VeraGridEngine.basic_structures import Logger, CxVec
 from VeraGridEngine.Devices.Substation.bus import Bus
@@ -18,10 +18,7 @@ from VeraGridEngine.Devices.Associations.emission_gas import EmissionGas
 from VeraGridEngine.Devices.Injections.generator_q_curve import GeneratorQCurve
 from VeraGridEngine.Devices.Profiles import ProfileBool, ProfileFloat, ProfileEnum
 from VeraGridEngine.Devices.Parents.editable_device import get_at, GCProp
-from VeraGridEngine.Devices.Parents.injection_parent import InjectionParent
-
-if TYPE_CHECKING:
-    from VeraGridEngine.Devices.Branches.transformer import Transformer2W
+from VeraGridEngine.Devices.Parents.synchronous_machine_parent import SynchronousMachineParent
 
 
 def compute_q(p: float, pf: float) -> float:
@@ -53,7 +50,7 @@ def compute_pf(p: float, q: float) -> float:
         return sign
 
 
-class Generator(InjectionParent):
+class Generator(SynchronousMachineParent):
     __slots__ = (
         'control_bus',
         'control_cn',
@@ -114,14 +111,6 @@ class Generator(InjectionParent):
         '_must_run_prof',
         'tpe',
         'is_static_generator',
-        '_Vnom',
-        '_Pfnom',
-        '_Xdpp',
-        '_Rg',
-        '_Vreg_range',
-        '_Rn',
-        '_Xn',
-        'unit_transformer',
     )
 
     LOCAL_PROPERTY_DECLARATIONS: Tuple[GCProp, ...] = (
@@ -462,79 +451,6 @@ class Generator(InjectionParent):
             definition='Use the static generator short-circuit model.',
             cat=[PrpCat.SC],
         ),
-        GCProp(
-            prop_name='Vnom',
-            units='kV',
-            tpe=float,
-            definition='Rated voltage of the machine, line-to-line (UrG of IEC 60909-0). '
-                       '0 means no data; it is not the bus nominal voltage.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Pfnom',
-            units='',
-            tpe=float,
-            definition='Rated power factor of the machine (cos(phi_rG) of IEC 60909-0), in (0, 1]. '
-                       '0 means no data; Pf is the operating one.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Xdpp',
-            units='p.u.',
-            tpe=float,
-            definition='Saturated subtransient reactance, direct axis, in p.u. of the machine: '
-                       'base Vnom^2/Snom, not the system base. 1e-20 or 0 means no data.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Rg',
-            units='Ohm',
-            tpe=float,
-            definition='Resistance of the synchronous machine (RG of IEC 60909-0). '
-                       '0 is a real value; 1e-20 means no data.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Vreg_range',
-            units='%',
-            tpe=float,
-            definition='Range of voltage regulation of the generator (pG of IEC 60909-0), in % of Vnom. '
-                       '0 means none.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Rn',
-            units='Ohm',
-            tpe=float,
-            definition='Resistance between the machine neutral and earth, once, not three times. It applies to '
-                       'conn = GroundedStar; FloatingStar and Delta are not earthed. 0 is a real value '
-                       '(Rn = Xn = 0: solid earth). When given, R0 and X0 are the machine\'s own; '
-                       'Rn = Xn = 1e-20 means no data, and R0 and X0 are the total. '
-                       'Data for IEC 60909: the other methods do not read it.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='Xn',
-            units='Ohm',
-            tpe=float,
-            definition='Reactance between the machine neutral and earth, once, not three times. It applies to '
-                       'conn = GroundedStar; FloatingStar and Delta are not earthed. 0 is a real value '
-                       '(Rn = Xn = 0: solid earth). When given, R0 and X0 are the machine\'s own; '
-                       'Rn = Xn = 1e-20 means no data, and R0 and X0 are the total. '
-                       'Data for IEC 60909: the other methods do not read it.',
-            cat=[PrpCat.SC],
-        ),
-        GCProp(
-            prop_name='unit_transformer',
-            units='',
-            tpe=DeviceType.Transformer2WDevice,
-            definition='Unit transformer of the power station unit this generator belongs to. Chosen by the user, '
-                       'never deduced; empty means none. Several generators may share it.',
-            editable=True,
-            # the transformers are loaded after the generators, so the reference is resolved once they are
-            reflexive=True,
-            cat=[PrpCat.SC],
-        ),
     )
 
     def __init__(self,
@@ -650,19 +566,26 @@ class Generator(InjectionParent):
         :param Rn: Resistance between the neutral and earth [Ohm], 1e-20 in both Rn and Xn for no data
         :param Xn: Reactance between the neutral and earth [Ohm], 1e-20 in both Rn and Xn for no data
         """
-        InjectionParent.__init__(self,
-                                 name=name,
-                                 idtag=idtag,
-                                 code=code,
-                                 bus=None,
-                                 active=active,
-                                 Cost=Cost,
-                                 mttf=mttf,
-                                 mttr=mttr,
-                                 capex=capex,
-                                 opex=opex,
-                                 build_status=build_status,
-                                 device_type=DeviceType.GeneratorDevice)
+        SynchronousMachineParent.__init__(self,
+                                          name=name,
+                                          idtag=idtag,
+                                          code=code,
+                                          bus=None,
+                                          active=active,
+                                          Cost=Cost,
+                                          mttf=mttf,
+                                          mttr=mttr,
+                                          capex=capex,
+                                          opex=opex,
+                                          build_status=build_status,
+                                          device_type=DeviceType.GeneratorDevice,
+                                          Vnom=Vnom,
+                                          Pfnom=Pfnom,
+                                          Xdpp=Xdpp,
+                                          Rg=Rg,
+                                          Vreg_range=Vreg_range,
+                                          Rn=Rn,
+                                          Xn=Xn)
 
         self.control_bus: Bus | None = None
         self.control_cn = None
@@ -785,18 +708,6 @@ class Generator(InjectionParent):
 
         self.tpe: GeneratorType = tpe
         self.is_static_generator = bool(is_static_generator)
-
-        # synchronous machine data of IEC 60909-0, not read by VeraGrid's other methods
-        self.Vnom = float(Vnom)
-        self.Pfnom = float(Pfnom)
-        self.Xdpp = float(Xdpp)
-        self.Rg = float(Rg)
-        self.Vreg_range = float(Vreg_range)
-        self.Rn = float(Rn)
-        self.Xn = float(Xn)
-
-        # unit transformer of the power station unit
-        self.unit_transformer: Transformer2W | None = None
 
     @property
     def P(self) -> float:
@@ -1703,166 +1614,6 @@ class Generator(InjectionParent):
         :return: None
         """
         self._Xr = float(val)
-
-    @property
-    def Vnom(self) -> float:
-        """
-        Rated voltage of the machine (kV), line-to-line. 0 means no data.
-
-        IEC 60909-0:2016, 6.6.1: "UrG is the rated voltage of the generator".
-
-        :return: float
-        """
-        return self._Vnom
-
-    @Vnom.setter
-    def Vnom(self, val: float) -> None:
-        """
-        Set ``Vnom``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Vnom = float(val)
-
-    @property
-    def Pfnom(self) -> float:
-        """
-        Rated power factor of the machine. 0 means no data.
-
-        IEC 60909-0:2016, 6.6.1: "cosϕrG is the power factor of the generator under rated conditions".
-
-        :return: float
-        """
-        return self._Pfnom
-
-    @Pfnom.setter
-    def Pfnom(self, val: float) -> None:
-        """
-        Set ``Pfnom``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Pfnom = float(val)
-
-    @property
-    def Xdpp(self) -> float:
-        """
-        Saturated subtransient reactance of the direct axis, in p.u. of the machine. 1e-20 or 0 means no data.
-
-        IEC 60909-0:2016, 3.20, subtransient reactance: "effective reactance of a synchronous machine at the
-        moment of short circuit", with the note "For the calculation of short-circuit currents the saturated
-        value of X"d is taken." 6.6.1: "x"d is the relative saturated subtransient reactance of the generator
-        related to the rated impedance: x"d = X"d / ZrG where ZrG = UrG² / SrG".
-
-        Interpretation: SrG is the existing ``Snom``, so the base impedance is Vnom²/Snom.
-
-        :return: float
-        """
-        return self._Xdpp
-
-    @Xdpp.setter
-    def Xdpp(self, val: float) -> None:
-        """
-        Set ``Xdpp``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Xdpp = float(val)
-
-    @property
-    def Rg(self) -> float:
-        """
-        Resistance of the synchronous machine (Ohm). 0 is a real value, 1e-20 means no data.
-
-        IEC 60909-0:2016, 6.6.1: "RG is the resistance of the generator".
-
-        :return: float
-        """
-        return self._Rg
-
-    @Rg.setter
-    def Rg(self, val: float) -> None:
-        """
-        Set ``Rg``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Rg = float(val)
-
-    @property
-    def Vreg_range(self) -> float:
-        """
-        Range of voltage regulation of the generator, in % of ``Vnom``. 0 means none.
-
-        IEC 60909-0:2016, 4.2: "pG Range of generator voltage regulation". 6.6.1: "If the terminal voltage of the
-        generator is permanently different from UrG, it may be necessary to introduce UG = UrG (1 + pG) instead of
-        UrG to Formula (18), when calculating maximum three-phase short-circuit currents."
-
-        Interpretation: pG is stored in %, so a pG of 0,05 is a Vreg_range of 5.
-
-        :return: float
-        """
-        return self._Vreg_range
-
-    @Vreg_range.setter
-    def Vreg_range(self, val: float) -> None:
-        """
-        Set ``Vreg_range``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Vreg_range = float(val)
-
-    @property
-    def Rn(self) -> float:
-        """
-        Resistance between the neutral of the machine and earth (Ohm), once, not three times.
-        Rn = Xn = 0 is a solid earth, Rn = Xn = 1e-20 means no data.
-
-        ``conn`` says whether the neutral is earthed: GroundedStar is earthed through Rn + j·Xn, FloatingStar and
-        Delta are not earthed. When Rn and Xn are given, ``R0`` and ``X0`` do not include them.
-
-        IEC 60909-0:2016, 6.6.1: "If an impedance is present between the neutral point of the generator and earth,
-        the correction factor KG shall not be applied to this impedance." 3.18.4, zero-sequence short-circuit
-        impedance at the short-circuit location: "It includes three times the neutral-to-earth impedance ZN."
-
-        :return: float
-        """
-        return self._Rn
-
-    @Rn.setter
-    def Rn(self, val: float) -> None:
-        """
-        Set ``Rn``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Rn = float(val)
-
-    @property
-    def Xn(self) -> float:
-        """
-        Reactance between the neutral of the machine and earth (Ohm), once, not three times. See ``Rn``.
-
-        :return: float
-        """
-        return self._Xn
-
-    @Xn.setter
-    def Xn(self, val: float) -> None:
-        """
-        Set ``Xn``.
-
-        :param val: Value to assign.
-        :return: None
-        """
-        self._Xn = float(val)
 
     @property
     def Cost2(self) -> float:
