@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from typing import Union, Dict
 from VeraGridEngine.Utils.NumericalMethods.common import find_closest_number
-from VeraGridEngine.enumerations import TapChangerTypes
+from VeraGridEngine.enumerations import TapChangerSwitching, TapChangerTypes
 from VeraGridEngine.basic_structures import Logger
 
 
@@ -41,6 +41,7 @@ class TapChanger:
         '_k_re_array',
         '_k_im_array',
         '_uses_explicit_table',
+        '_switching',
     )
 
     def __init__(self,
@@ -49,7 +50,8 @@ class TapChanger:
                  normal_position: int = 2,
                  dV: float = 0.01,
                  asymmetry_angle: float = 90.0,
-                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation) -> None:
+                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation,
+                 switching: TapChangerSwitching = TapChangerSwitching.Unknown) -> None:
         """
         Tap changer
         :param total_positions: Total number of positions
@@ -57,6 +59,7 @@ class TapChanger:
         :param dV: per unit of voltage increment (p.u.)
         :param asymmetry_angle: Asymmetry angle (deg)
         :param tc_type: Tap changer type
+        :param switching: Whether the taps are changed on load or off load, Unknown for no data
         """
         neutral_position = int(neutral_position)
         total_positions = int(total_positions)
@@ -85,6 +88,9 @@ class TapChanger:
         # tap changer mode
         self._tc_type: TapChangerTypes = tc_type
 
+        # on-load or off-load tap changer
+        self.switching = switching
+
         # original CGMES low step, when this tap changer comes from CGMES
         self._low_step = 0
 
@@ -111,7 +117,8 @@ class TapChanger:
             normal_position=self._normal_position,
             dV=self._dV,
             asymmetry_angle=self._asymmetry_angle,
-            tc_type=self._tc_type
+            tc_type=self._tc_type,
+            switching=self._switching
         )
         elm._low_step = self._low_step
         elm._negative_low = self._negative_low
@@ -166,6 +173,41 @@ class TapChanger:
     def tc_type(self, tc_type: TapChangerTypes) -> None:
         self._tc_type = tc_type
         self.recalc()
+
+    @property
+    def switching(self) -> TapChangerSwitching:
+        """
+        Whether the tap changer can change its position with the transformer in service. Unknown means no data.
+
+        It is a datum of the equipment: ``tc_type`` says what the taps regulate, and the control modes of the
+        transformer what a study controls, so neither of them tells it. VeraGrid's methods do not read it.
+
+        IEC 60909-0:2016 has one correction factor for "Power station units with on-load tap-changer" (6.7.1) and
+        another for "Power station units without on-load tap-changer" (6.7.2).
+
+        Interpretation: a unit transformer "with on-load tap-changer" is one with OnLoad. One that "has off-load
+        taps" (6.7.2) is one with OffLoad and declared taps, that is, whose ``tc_type`` is not NoRegulation.
+
+        Interpretation: the range pT of 6.7.2 needs no datum of its own. In a VoltageRegulation changer, with the
+        high voltage at the "from" side, 1 ± pT is the inverse of ``tap_modules_array``; at the "to" side, it is the
+        array itself. A NoRegulation changer gives no range: its table is all ones, whether it has taps or not.
+
+        :return: TapChangerSwitching
+        """
+        return self._switching
+
+    @switching.setter
+    def switching(self, val: TapChangerSwitching) -> None:
+        """
+        Set ``switching``.
+
+        :param val: Value to assign.
+        :return: None
+        """
+        if isinstance(val, TapChangerSwitching):
+            self._switching = val
+        else:
+            raise TypeError(f'Expected TapChangerSwitching but got {type(val)}')
 
     @property
     def total_positions(self) -> int:
@@ -401,6 +443,7 @@ class TapChanger:
         tap_data["normal_position"] = self.normal_position
         tap_data["tap_position"] = self._tap_position
         tap_data["type"] = str(self.tc_type)
+        tap_data["switching"] = str(self.switching)
         tap_data["low_step"] = self._low_step
         tap_data["negative_low"] = self._negative_low
         tap_data["tap_module_table"] = self._m_array.tolist()
@@ -440,6 +483,17 @@ class TapChanger:
         self.normal_position = data.get("normal_position", 2)
         self.tap_position = data.get("tap_position", 2)
         self.tc_type = TapChangerTypes(data.get("type", TapChangerTypes.NoRegulation.value))
+
+        # Older files do not have it, which is no data
+        switching: object = data.get("switching", TapChangerSwitching.Unknown.value)
+        if switching in TapChangerSwitching.list():
+            self.switching = TapChangerSwitching(switching)
+        else:
+            self.switching = TapChangerSwitching.Unknown
+            logger.add_warning("Tap changer switching not recognised, left as unknown",
+                               device_property="switching", value=str(switching),
+                               expected_value=str(TapChangerSwitching.list()))
+
         low_step = data.get("low_step", None)
         if low_step is None:
             negative_low = data.get("negative_low", False)
@@ -729,7 +783,8 @@ class TapChanger:
                 and (self.neutral_position == other.neutral_position)
                 and (self.normal_position == other.normal_position)
                 and (self.tap_position == other.tap_position)
-                and (self.tc_type == other.tc_type))
+                and (self.tc_type == other.tc_type)
+                and (self.switching == other.switching))
 
     def __str__(self) -> str:
         """

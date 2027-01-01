@@ -10,7 +10,7 @@ from typing import Union, Tuple
 
 from VeraGridEngine.Devices.Substation.bus import Bus
 from VeraGridEngine.enumerations import (BuildStatus, TapModuleControl, TapPhaseControl, SubObjectType, TapChangerTypes,
-                                         PrpCat, ParamPowerFlowReferenceType)
+                                         TapChangerSwitching, PrpCat, ParamPowerFlowReferenceType)
 from VeraGridEngine.Devices.Parents.branch_parent import BranchParent
 from VeraGridEngine.Devices.Branches.tap_changer import TapChanger
 from VeraGridEngine.Devices.Parents.editable_device import DeviceType, get_at, GCProp
@@ -321,7 +321,8 @@ class ControllableBranchParent(BranchParent):
                  tc_normal_position: int = 2,
                  tc_dV: float = 0.01,
                  tc_asymmetry_angle=90,
-                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation):
+                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation,
+                 tc_switching: TapChangerSwitching = TapChangerSwitching.Unknown):
         """
         Transformer constructor
         :param name: Name of the branch
@@ -369,6 +370,7 @@ class ControllableBranchParent(BranchParent):
         :param capex: Cost of investment (e/MW)
         :param opex: Cost of operation (e/MWh)
         :param build_status: build status (now time)
+        :param tc_switching: Whether the taps are changed on load or off load, Unknown for no data
         """
 
         BranchParent.__init__(self,
@@ -421,7 +423,8 @@ class ControllableBranchParent(BranchParent):
                                        normal_position=tc_normal_position,
                                        dV=tc_dV,
                                        asymmetry_angle=tc_asymmetry_angle,
-                                       tc_type=tc_type)
+                                       tc_type=tc_type,
+                                       switching=tc_switching)
 
         # Tap module
         if tap_module != 0:

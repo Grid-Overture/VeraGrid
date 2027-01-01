@@ -3797,6 +3797,43 @@ class TapChangerTypes(Enum):
         return list(enum_item.value for enum_item in cls)
 
 
+class TapChangerSwitching(Enum):
+    """
+    Whether a tap changer can change its position with the transformer in service
+    """
+    Unknown = 'Unknown'  # no data: it is not the same as off-load
+    OnLoad = 'OnLoad'
+    OffLoad = 'OffLoad'
+
+    def __str__(self) -> str:
+        """Return the enum value as text."""
+        return str(self.value)
+
+    def __repr__(self) -> str:
+        """Return the enum value representation."""
+        return str(self)
+
+    @staticmethod
+    def argparse(s):
+        """
+
+        :param s:
+        :return:
+        """
+        try:
+            return TapChangerSwitching[s]
+        except KeyError:
+            return s
+
+    @classmethod
+    def list(cls):
+        """
+
+        :return:
+        """
+        return list(enum_item.value for enum_item in cls)
+
+
 class BuildStatus(Enum):
     """
     Asset build status options
