@@ -4,12 +4,15 @@
 # SPDX-License-Identifier: MPL-2.0
 from __future__ import annotations
 
+from typing import List
+
 from VeraGridEngine.IO.dgs.devices.base.dgsexactoptionalproperty import DgsExactOptionalProperty
 from VeraGridEngine.IO.dgs.devices.base.dgsproperty import DgsProperty
 
 
 
 from VeraGridEngine.IO.dgs.devices.base.dgselement import DGSElement
+from VeraGridEngine.IO.dgs.devices._parsing import dgs_get, split_dgs_line
 
 
 
@@ -131,6 +134,10 @@ class ElmTr4(DGSElement):
         "ignd_lv1",
         "ignd_lv2",
         "ignd_lv3",
+        "cgnd_hv0",
+        "cgnd_lv1",
+        "cgnd_lv2",
+        "cgnd_lv3",
         "ifc",
         "constr",
         "appr_status",
@@ -621,6 +628,10 @@ class ElmTr4(DGSElement):
         self.ignd_lv1: int | None = None
         self.ignd_lv2: int | None = None
         self.ignd_lv3: int | None = None
+        self.cgnd_hv0: int | None = None
+        self.cgnd_lv1: int | None = None
+        self.cgnd_lv2: int | None = None
+        self.cgnd_lv3: int | None = None
         self.ifc: int | None = None
         self.constr: int | None = None
         self.appr_status: int | None = None
@@ -727,3 +738,21 @@ class ElmTr4(DGSElement):
         self.pRating_lv2: str | None = None
         self.pRating_lv3: str | None = None
         self.pMeteo: str | None = None
+
+    @classmethod
+    def parse_line(cls, line: str, header_map: dict[str, int]) -> "ElmTr4":
+        """Read the element, plus its star-point flags, which are read only and not written back to DGS.
+
+        :param line: Raw DGS line.
+        :param header_map: Column index by header name.
+        :return: Parsed transformer.
+        """
+        obj: ElmTr4 = super().parse_line(line, header_map)
+        parts: List[str] = split_dgs_line(line)
+        flag: DgsProperty = DgsProperty("cgnd", "i", "Star point: 0 connected, 1 not connected", py_name="cgnd",
+                                        optional=True)
+        obj.cgnd_hv0 = flag.parse(dgs_get(parts, header_map, "cgnd_hv0"))
+        obj.cgnd_lv1 = flag.parse(dgs_get(parts, header_map, "cgnd_lv1"))
+        obj.cgnd_lv2 = flag.parse(dgs_get(parts, header_map, "cgnd_lv2"))
+        obj.cgnd_lv3 = flag.parse(dgs_get(parts, header_map, "cgnd_lv3"))
+        return obj

@@ -124,6 +124,22 @@ class DgsProperty:
         # String/reference
         return raw
 
+    def is_unreadable(self, raw: str) -> bool:
+        """
+        Is this cell a number that cannot be read? ``parse`` returns the same for it as for a missing one.
+
+        :param raw: incoming value
+        :return: True if there is text and it is not a number
+        """
+        if self.py_type not in (int, float) or raw.strip() in ("", "*"):
+            return False
+        else:
+            try:
+                float(raw.replace(",", "."))
+                return False
+            except ValueError:
+                return True
+
     def format(self, value: str | int | bool | float | None) -> str:
         """
 
