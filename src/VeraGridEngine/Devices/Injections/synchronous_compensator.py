@@ -5,14 +5,14 @@
 from typing import Tuple
 import numpy as np
 
-from VeraGridEngine.Devices.Parents.injection_parent import InjectionParent
+from VeraGridEngine.Devices.Parents.synchronous_machine_parent import SynchronousMachineParent
 from VeraGridEngine.Devices.Parents.editable_device import GCProp
 from VeraGridEngine.Devices.Profiles import ProfileBool, ProfileFloat
 from VeraGridEngine.Devices.Substation.bus import Bus
 from VeraGridEngine.enumerations import BuildStatus, DeviceType, PrpCat
 
 
-class SynchronousCompensator(InjectionParent):
+class SynchronousCompensator(SynchronousMachineParent):
     """Synchronous compensator (synchronous condenser) rotating reactive power device."""
 
     __slots__ = (
@@ -98,14 +98,16 @@ class SynchronousCompensator(InjectionParent):
             prop_name="R0",
             units="p.u.",
             tpe=float,
-            definition="Zero-sequence resistance in machine base.",
+            definition="Zero-sequence resistance in machine base. When Rn and Xn are given, it is the machine's own, "
+                       "without the neutral; with no data in them, it is the total.",
             cat=[PrpCat.SC],
         ),
         GCProp(
             prop_name="X0",
             units="p.u.",
             tpe=float,
-            definition="Zero-sequence reactance in machine base.",
+            definition="Zero-sequence reactance in machine base. When Rn and Xn are given, it is the machine's own, "
+                       "without the neutral; with no data in them, it is the total.",
             cat=[PrpCat.SC],
         ),
         GCProp(
@@ -157,6 +159,13 @@ class SynchronousCompensator(InjectionParent):
         capex: float = 0.0,
         opex: float = 0.0,
         build_status: BuildStatus = BuildStatus.Commissioned,
+        Vnom: float = 0.0,
+        Pfnom: float = 0.0,
+        Xdpp: float = 1e-20,
+        Rg: float = 1e-20,
+        Vreg_range: float = 0.0,
+        Rn: float = 1e-20,
+        Xn: float = 1e-20,
     ) -> None:
         """
         Initialize a SynchronousCompensator device.
@@ -185,8 +194,15 @@ class SynchronousCompensator(InjectionParent):
         :param capex: Capital expenditure.
         :param opex: Operational expenditure.
         :param build_status: Build status.
+        :param Vnom: Rated voltage of the machine in kV, 0 for no data.
+        :param Pfnom: Rated power factor of the machine; 0 is its rated value, since it only delivers reactive power.
+        :param Xdpp: Saturated subtransient reactance (p.u. of the machine), 1e-20 for no data.
+        :param Rg: Resistance of the machine in Ohm, 1e-20 for no data.
+        :param Vreg_range: Range of voltage regulation in %.
+        :param Rn: Resistance between the neutral and earth in Ohm, 1e-20 in both Rn and Xn for no data.
+        :param Xn: Reactance between the neutral and earth in Ohm, 1e-20 in both Rn and Xn for no data.
         """
-        InjectionParent.__init__(
+        SynchronousMachineParent.__init__(
             self,
             name=name,
             idtag=idtag,
@@ -200,6 +216,13 @@ class SynchronousCompensator(InjectionParent):
             opex=opex,
             build_status=build_status,
             device_type=DeviceType.SynchronousCompensatorDevice,
+            Vnom=Vnom,
+            Pfnom=Pfnom,
+            Xdpp=Xdpp,
+            Rg=Rg,
+            Vreg_range=Vreg_range,
+            Rn=Rn,
+            Xn=Xn,
         )
         self._Vset: float = float(Vset)
         self._Vset_prof: ProfileFloat = ProfileFloat(default_value=self._Vset)
@@ -345,7 +368,7 @@ class SynchronousCompensator(InjectionParent):
 
     @property
     def R0(self) -> float:
-        """Get zero-sequence resistance."""
+        """Get zero-sequence resistance: the machine's own with Rn and Xn given, the total with them at "no data"."""
         return self._R0
 
     @R0.setter
@@ -355,7 +378,7 @@ class SynchronousCompensator(InjectionParent):
 
     @property
     def X0(self) -> float:
-        """Get zero-sequence reactance."""
+        """Get zero-sequence reactance: the machine's own with Rn and Xn given, the total with them at "no data"."""
         return self._X0
 
     @X0.setter

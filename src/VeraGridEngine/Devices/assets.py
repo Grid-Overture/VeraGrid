@@ -8950,14 +8950,16 @@ class Assets:
 
     def clear_unit_transformer_links(self, transformer_idtags: Set[str]) -> None:
         """
-        Empty the unit transformer of the generators and batteries that point to deleted transformers
+        Empty the unit transformer of the synchronous machines that point to deleted transformers
+
+        They are the devices that inherit from SynchronousMachineParent: generators, batteries and compensators.
 
         The idtags are compared because, after merging circuits, a link may hold another instance of the transformer.
 
         :param transformer_idtags: idtags of the deleted transformers
         :return: None
         """
-        for lst in (self._generators, self._batteries):
+        for lst in (self._generators, self._batteries, self._synchronous_compensators):
             for elm in lst:
                 if elm.unit_transformer is not None and elm.unit_transformer.idtag in transformer_idtags:
                     elm.unit_transformer = None
@@ -10907,6 +10909,7 @@ class Assets:
                 DeviceType.ModellingAuthority: self.modelling_authorities,
                 DeviceType.FacilityDevice: self.facilities,
                 DeviceType.BusDevice: self.buses,
+                DeviceType.Transformer2WDevice: self.transformers2w,
                 DeviceType.RmsModelTemplateDevice: self.get_rms_models_by_device_type(elm_type),
                 DeviceType.EmtModelTemplateDevice: self.get_emt_models_by_device_type(elm_type),
             }
