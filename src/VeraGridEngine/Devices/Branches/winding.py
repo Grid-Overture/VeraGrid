@@ -15,6 +15,12 @@ from VeraGridEngine.Devices.Parents.editable_device import DeviceType
 
 
 class Winding(Transformer2W):
+    """
+    Branch of the star equivalent of a transformer with more than two windings, from its bus to the internal star.
+
+    The neutral impedance of the winding is that of its external side, ``Rn_f`` and ``Xn_f`` in the windings that
+    ``Transformer3W`` creates. The side of the internal star has no neutral, so its data have no meaning.
+    """
     __slots__ = ()
 
     def __init__(self,

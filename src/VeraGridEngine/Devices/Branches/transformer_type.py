@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MPL-2.0
 from typing import Tuple, Union
 from numpy import sqrt
-from VeraGridEngine.enumerations import TapChangerTypes, WindingType, PrpCat
+from VeraGridEngine.enumerations import TapChangerSwitching, TapChangerTypes, WindingType, PrpCat
 from VeraGridEngine.Devices.Parents.editable_device import DeviceType, GCProp
 from VeraGridEngine.Devices.Parents.dynamic_parent import DynamicDevice
 from VeraGridEngine.Devices.Branches.tap_changer import TapChanger
@@ -110,6 +110,14 @@ class TransformerType(DynamicDevice):
             cat=[PrpCat.PF],
         ),
         GCProp(
+            prop_name='tc_switching',
+            units='',
+            tpe=TapChangerSwitching,
+            definition='Whether the taps are changed on load or off load. Unknown means no data. '
+                       'Data for IEC 60909: the other methods do not read it.',
+            cat=[PrpCat.SC],
+        ),
+        GCProp(
             prop_name='total_positions',
             units='',
             tpe=int,
@@ -213,7 +221,8 @@ class TransformerType(DynamicDevice):
                  capex: float = 0.0,
                  opex: float = 0.0,
                  vector_group_number: int = 0,
-                 frequency: float = 50.0) -> None:
+                 frequency: float = 50.0,
+                 tc_switching: TapChangerSwitching = TapChangerSwitching.Unknown) -> None:
         """
         Transformer template from the short circuit study
         :param hv_nominal_voltage: Nominal voltage of the high voltage side in kV
@@ -236,6 +245,7 @@ class TransformerType(DynamicDevice):
         :param opex: Operating expenditures
         :param vector_group_number: Vector Group Number
         :param frequency: Rated frequency in Hz
+        :param tc_switching: Whether the taps are changed on load or off load, Unknown for no data
         """
         DynamicDevice.__init__(self,
                                name=name,
@@ -275,7 +285,8 @@ class TransformerType(DynamicDevice):
                                        neutral_position=neutral_position,
                                        dV=dV,
                                        asymmetry_angle=asymmetry_angle,
-                                       tc_type=tc_type)
+                                       tc_type=tc_type,
+                                       switching=tc_switching)
 
     @property
     def tap_module_min(self) -> float:
@@ -415,6 +426,18 @@ class TransformerType(DynamicDevice):
         else:
             raise TypeError(f'Expected TapChangerTypes but got {type(value)}')
 
+    @property
+    def tc_switching(self) -> TapChangerSwitching:
+        """
+        Whether the taps are changed on load or off load, see ``TapChanger.switching``
+        :return: TapChangerSwitching
+        """
+        return self._tap_changer.switching
+
+    @tc_switching.setter
+    def tc_switching(self, value: TapChangerSwitching):
+        self._tap_changer.switching = value
+
     def get_impedances(self, VH: float, VL: float, Sbase: float):
         """
         Compute the branch parameters of a transformer from the short circuit test
@@ -448,7 +471,8 @@ class TransformerType(DynamicDevice):
                           neutral_position=self.neutral_position,
                           dV=self.dV,
                           asymmetry_angle=self.asymmetry_angle,
-                          tc_type=self.tc_type)
+                          tc_type=self.tc_type,
+                          switching=self.tc_switching)
 
     # Scalar property accessors coerce assignments to the declared schema types.
 

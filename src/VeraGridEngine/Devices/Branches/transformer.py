@@ -9,7 +9,7 @@ from typing import Tuple
 from VeraGridEngine.basic_structures import Logger, Mat, IntVec
 from VeraGridEngine.Devices.Substation.bus import Bus
 from VeraGridEngine.enumerations import (BuildStatus, TapPhaseControl,
-                                         TapModuleControl, TapChangerTypes, WindingType, PrpCat,
+                                         TapModuleControl, TapChangerSwitching, TapChangerTypes, WindingType, PrpCat,
                                          ParamPowerFlowReferenceType)
 from VeraGridEngine.Devices.Parents.controllable_branch_parent import ControllableBranchParent
 from VeraGridEngine.Devices.Branches.transformer_type import TransformerType, reverse_transformer_short_circuit_study
@@ -32,6 +32,10 @@ class Transformer2W(ControllableBranchParent):
         '_conn_t',
         '_vector_group_number',
         '_phases',
+        '_Rn_f',
+        '_Xn_f',
+        '_Rn_t',
+        '_Xn_t',
     )
 
     LOCAL_PROPERTY_DECLARATIONS: Tuple[GCProp, ...] = (
@@ -122,6 +126,50 @@ class Transformer2W(ControllableBranchParent):
             editable=False,
             cat=[PrpCat.TP],
         ),
+        GCProp(
+            prop_name='Rn_f',
+            units='Ohm',
+            tpe=float,
+            definition='Resistance between the neutral of the from side and earth, once, not three times, in Ohm of '
+                       'that side. It applies to conn_f = GroundedStar or GroundedZigZag. 0 is a real value '
+                       '(Rn_f = Xn_f = 0: solid earth). When given, R0 and X0 do not include it; '
+                       'Rn_f = Xn_f = 1e-20 means no data, and R0 and X0 include it. '
+                       'Data for IEC 60909: the other methods do not read it.',
+            cat=[PrpCat.SC],
+        ),
+        GCProp(
+            prop_name='Xn_f',
+            units='Ohm',
+            tpe=float,
+            definition='Reactance between the neutral of the from side and earth, once, not three times, in Ohm of '
+                       'that side. It applies to conn_f = GroundedStar or GroundedZigZag. 0 is a real value '
+                       '(Rn_f = Xn_f = 0: solid earth). When given, R0 and X0 do not include it; '
+                       'Rn_f = Xn_f = 1e-20 means no data, and R0 and X0 include it. '
+                       'Data for IEC 60909: the other methods do not read it.',
+            cat=[PrpCat.SC],
+        ),
+        GCProp(
+            prop_name='Rn_t',
+            units='Ohm',
+            tpe=float,
+            definition='Resistance between the neutral of the to side and earth, once, not three times, in Ohm of '
+                       'that side. It applies to conn_t = GroundedStar or GroundedZigZag. 0 is a real value '
+                       '(Rn_t = Xn_t = 0: solid earth). When given, R0 and X0 do not include it; '
+                       'Rn_t = Xn_t = 1e-20 means no data, and R0 and X0 include it. '
+                       'Data for IEC 60909: the other methods do not read it.',
+            cat=[PrpCat.SC],
+        ),
+        GCProp(
+            prop_name='Xn_t',
+            units='Ohm',
+            tpe=float,
+            definition='Reactance between the neutral of the to side and earth, once, not three times, in Ohm of '
+                       'that side. It applies to conn_t = GroundedStar or GroundedZigZag. 0 is a real value '
+                       '(Rn_t = Xn_t = 0: solid earth). When given, R0 and X0 do not include it; '
+                       'Rn_t = Xn_t = 1e-20 means no data, and R0 and X0 include it. '
+                       'Data for IEC 60909: the other methods do not read it.',
+            cat=[PrpCat.SC],
+        ),
     )
 
     def __init__(self,
@@ -186,7 +234,12 @@ class Transformer2W(ControllableBranchParent):
                  tc_normal_position: int = 2,
                  tc_dV: float = 0.01,
                  tc_asymmetry_angle=90,
-                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation):
+                 tc_type: TapChangerTypes = TapChangerTypes.NoRegulation,
+                 tc_switching: TapChangerSwitching = TapChangerSwitching.Unknown,
+                 Rn_f: float = 1e-20,
+                 Xn_f: float = 1e-20,
+                 Rn_t: float = 1e-20,
+                 Xn_t: float = 1e-20):
         """
         Transformer constructor
         :param name: Name of the branch
@@ -240,6 +293,11 @@ class Transformer2W(ControllableBranchParent):
         :param capex: Cost of investment (e/MW)
         :param opex: Cost of operation (e/MWh)
         :param build_status: build status (now time)
+        :param tc_switching: Whether the taps are changed on load or off load, Unknown for no data
+        :param Rn_f: Resistance between the from-side neutral and earth [Ohm], 1e-20 in Rn_f and Xn_f for no data
+        :param Xn_f: Reactance between the from-side neutral and earth [Ohm], 1e-20 in Rn_f and Xn_f for no data
+        :param Rn_t: Resistance between the to-side neutral and earth [Ohm], 1e-20 in Rn_t and Xn_t for no data
+        :param Xn_t: Reactance between the to-side neutral and earth [Ohm], 1e-20 in Rn_t and Xn_t for no data
         """
 
         ControllableBranchParent.__init__(self,
@@ -298,7 +356,8 @@ class Transformer2W(ControllableBranchParent):
                                           tc_normal_position=tc_normal_position,
                                           tc_dV=tc_dV,
                                           tc_asymmetry_angle=tc_asymmetry_angle,
-                                          tc_type=tc_type)
+                                          tc_type=tc_type,
+                                          tc_switching=tc_switching)
 
         # set the high and low voltage values
         self._HV: float | None = None if HV is None else float(HV)
@@ -327,6 +386,12 @@ class Transformer2W(ControllableBranchParent):
         self._conn_t: WindingType = conn_t
         self._vector_group_number: int = 0
         self._phases: IntVec = np.array([1, 2, 3])
+
+        # impedance between the neutral of each side and earth
+        self.Rn_f = float(Rn_f)
+        self.Xn_f = float(Xn_f)
+        self.Rn_t = float(Rn_t)
+        self.Xn_t = float(Xn_t)
 
         # TODO: do we need to edit the phases vector?
 
@@ -1238,3 +1303,102 @@ class Transformer2W(ControllableBranchParent):
         :return: None
         """
         self._Vsc = float(val)
+
+    @property
+    def Rn_f(self) -> float:
+        """
+        Resistance between the neutral of the "from" side and earth, in Ohm of that side, once, not three times.
+        Rn_f = Xn_f = 0 is a solid earth, Rn_f = Xn_f = 1e-20 means no data. ``Rn_t`` and ``Xn_t`` are those of the
+        "to" side.
+
+        IEC 60909-0:2016, 6.3.3: "Impedances between a star point and earth shall be introduced without correction
+        factor." 6.7.2: "When an impedance is present between the star point of the transformer and earth, the
+        correction factor KSO shall not be applied to this impedance." 3.18.4, zero-sequence short-circuit impedance
+        at the short-circuit location: "It includes three times the neutral-to-earth impedance ZN."
+
+        Interpretation: each side has its own impedance, as ZNA and ZNB of IEC TR 60909-4:2021, Table 1, no. 7.
+
+        Interpretation: ``conn_f`` and ``conn_t`` alone say whether the neutral of a side is earthed. GroundedStar and
+        GroundedZigZag are earthed through Rn + j·Xn. FloatingStar, FloatingZigZag and Delta are not. NeutralStar and
+        NeutralZigZag, a neutral brought out to a conductor, are given no meaning here.
+
+        Interpretation: ``R0`` and ``X0`` do not include the neutral of a side that gives it, and include that of a
+        side at "no data". With none of them given, they are the total.
+
+        Interpretation: a neutral common to two sides, as in an autotransformer (IEC TR 60909-4:2021, Table 1, no. 6
+        and no. 8), is not declared here, because one impedance per side does not describe it. It stays in ``R0`` and
+        ``X0``.
+
+        :return: float
+        """
+        return self._Rn_f
+
+    @Rn_f.setter
+    def Rn_f(self, val: float) -> None:
+        """
+        Set ``Rn_f``.
+
+        :param val: Value to assign.
+        :return: None
+        """
+        self._Rn_f = float(val)
+
+    @property
+    def Xn_f(self) -> float:
+        """
+        Reactance between the neutral of the "from" side and earth, in Ohm of that side, once, not three times.
+        See ``Rn_f``.
+
+        :return: float
+        """
+        return self._Xn_f
+
+    @Xn_f.setter
+    def Xn_f(self, val: float) -> None:
+        """
+        Set ``Xn_f``.
+
+        :param val: Value to assign.
+        :return: None
+        """
+        self._Xn_f = float(val)
+
+    @property
+    def Rn_t(self) -> float:
+        """
+        Resistance between the neutral of the "to" side and earth, in Ohm of that side, once, not three times.
+        See ``Rn_f``.
+
+        :return: float
+        """
+        return self._Rn_t
+
+    @Rn_t.setter
+    def Rn_t(self, val: float) -> None:
+        """
+        Set ``Rn_t``.
+
+        :param val: Value to assign.
+        :return: None
+        """
+        self._Rn_t = float(val)
+
+    @property
+    def Xn_t(self) -> float:
+        """
+        Reactance between the neutral of the "to" side and earth, in Ohm of that side, once, not three times.
+        See ``Rn_f``.
+
+        :return: float
+        """
+        return self._Xn_t
+
+    @Xn_t.setter
+    def Xn_t(self, val: float) -> None:
+        """
+        Set ``Xn_t``.
+
+        :param val: Value to assign.
+        :return: None
+        """
+        self._Xn_t = float(val)
