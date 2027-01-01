@@ -21,7 +21,7 @@ from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circu
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_iec60909 import (
     MAX_CASE_TEMPERATURE,
     find_lost_ratios,
-    get_iec60909_resistances,
+    get_iec60909_impedances,
     log_iec60909_scope,
     short_circuit_iec60909)
 from VeraGridEngine.Simulations.ShortCircuitStudies.short_circuit_results import ShortCircuitResults
@@ -534,18 +534,27 @@ class ShortCircuitDriver(SimulationDriverTemplate):
         else:
             nc = self.numerical_circuit.copy()
 
-        # IEC 60909: line resistances of the maximum case, and the ratios lost when the split merges buses
+        # IEC 60909: lines at the temperature of the maximum case and transformers in main position, and the
+        # ratios lost when the split merges buses
         iec_resistance: Vec = nc.passive_branch_data.R
+        iec_reactance: Vec = nc.passive_branch_data.X
+        iec_tap_errors: dict[int, str] = dict()
         iec_lost_ratios: BoolVec = np.zeros(nc.nbr, dtype=bool)
         if any(event.method == MethodShortCircuit.iec60909 for index, event in enumerate(grid.short_circuit_event)
                if self.fault_indices is None or index in self.fault_indices):
-            # A new array: the other methods keep the compiled resistances.
-            iec_resistance = get_iec60909_resistances(nc=nc,
-                                                      lines=grid.lines,
-                                                      temperature=MAX_CASE_TEMPERATURE,
-                                                      tolerance_mode=pf_options.branch_impedance_tolerance_mode,
-                                                      logger=self.logger)
-            iec_lost_ratios = find_lost_ratios(nc=nc, resistance=iec_resistance, logger=self.logger)
+            # New arrays: the other methods keep the compiled impedances.
+            iec_resistance, iec_reactance, iec_tap_errors = get_iec60909_impedances(
+                nc=nc,
+                lines=grid.lines,
+                transformers=grid.get_transformers2w() + grid.get_windings(),
+                temperature=MAX_CASE_TEMPERATURE,
+                tolerance_mode=pf_options.branch_impedance_tolerance_mode,
+                logger=self.logger)
+            iec_lost_ratios = find_lost_ratios(nc=nc,
+                                               resistance=iec_resistance,
+                                               reactance=iec_reactance,
+                                               tap_errors=iec_tap_errors,
+                                               logger=self.logger)
         else:
             pass
 
@@ -740,9 +749,11 @@ class ShortCircuitDriver(SimulationDriverTemplate):
                                     fault_currents = short_circuit_iec60909(
                                         nc=island,
                                         resistance=iec_resistance[island.passive_branch_data.original_idx],
+                                        reactance=iec_reactance[island.passive_branch_data.original_idx],
                                         bus_index=island_bus_index,
                                         circuit_nc=nc,
                                         circuit_bus_index=bus_idx,
+                                        tap_errors=iec_tap_errors,
                                         lost_ratios=iec_lost_ratios,
                                         fault_type=sc_definition.fault_type,
                                         fault_impedance=sc_definition.get_fault_impedance(),

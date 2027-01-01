@@ -23,6 +23,8 @@ from VeraGridEngine.DataStructures.hvdc_data import HvdcData
 from VeraGridEngine.DataStructures.numerical_circuit import NumericalCircuit
 from VeraGridEngine.DataStructures.passive_branch_data import PassiveBranchData
 from VeraGridEngine.Devices.Branches.line import Line
+from VeraGridEngine.Devices.Branches.tap_changer import TapChanger
+from VeraGridEngine.Devices.Branches.transformer import Transformer2W
 from VeraGridEngine.Devices.Injections.external_grid import ExternalGrid
 from VeraGridEngine.Simulations.ShortCircuitStudies.NumericalMethods.short_circuit_sequences import (
     compute_admittances_seq)
@@ -35,6 +37,10 @@ MIN_SOURCE_IMPEDANCE: float = 1e-12
 
 # Below this value (p.u.) a branch admittance hides the others of its buses in double precision.
 MIN_BRANCH_IMPEDANCE: float = 1e-10
+
+# Largest difference from the rated ratio (p.u., and rad) of the main position: that of a rounded tap table,
+# below the step of a tap changer.
+MAIN_POSITION_TOLERANCE: float = 1e-3
 
 # Conductor temperature (°C) of the maximum short-circuit currents, 7.1.2 f)
 MAX_CASE_TEMPERATURE: float = 20.0
@@ -78,56 +84,129 @@ def get_voltage_factor(v_nom: float, case: Iec60909Case) -> float | None:
         return 1.10 if is_max else 1.00
 
 
-def get_iec60909_resistances(nc: NumericalCircuit,
-                             lines: List[Line],
-                             temperature: float,
-                             tolerance_mode: BranchImpedanceMode,
-                             logger: Logger) -> Vec:
+def get_main_position_factors(tap_changer: TapChanger) -> Tuple[float, float] | None:
     """
-    Series resistances of the branches, with those of the lines at a given conductor temperature.
+    Impedance factors of a transformer at the main position of its tap changer.
+
+    5.2: "c) The impedance of the transformers is referred to the tap-changer in main position."
+
+    Interpretation: the main position is ``neutral_position``. The symbol tr is the "Rated transformation ratio
+    (tap-changer in main position)", so a table whose module there is not 1, or whose angle is not 0, contradicts
+    it, and the main position is not known. Neither is it if it is out of the table. It does not matter when every
+    position has the same factors.
+
+    :param tap_changer: Tap changer of the transformer or winding
+    :return: Factors of the resistance and of the reactance, or None if they depend on an unknown main position
+    """
+    factors_r: Vec = tap_changer.impedance_correction_real_array
+    factors_x: Vec = tap_changer.impedance_correction_imag_array
+    modules: Vec = tap_changer.tap_modules_array
+    angles: Vec = tap_changer.tap_angles_array
+    position: int = tap_changer.neutral_position
+
+    if (0 <= position < min(len(factors_r), len(factors_x), len(modules), len(angles))
+            and abs(modules[position] - 1.0) <= MAIN_POSITION_TOLERANCE
+            and abs(angles[position]) <= MAIN_POSITION_TOLERANCE):
+        return float(factors_r[position]), float(factors_x[position])
+    elif len(factors_r) == 0 or len(factors_x) == 0:
+        return 1.0, 1.0
+    elif np.all(factors_r == factors_r[0]) and np.all(factors_x == factors_x[0]):
+        return float(factors_r[0]), float(factors_x[0])
+    else:
+        return None
+
+
+def get_iec60909_impedances(nc: NumericalCircuit,
+                            lines: List[Line],
+                            transformers: List[Transformer2W],
+                            temperature: float,
+                            tolerance_mode: BranchImpedanceMode,
+                            logger: Logger) -> Tuple[Vec, Vec, Dict[int, str]]:
+    """
+    Series impedances of the branches: lines at a given conductor temperature, transformers in main position.
 
     7.1.2, maximum short-circuit currents: "f) Resistance RL of lines (overhead lines and cables) shall be
     introduced at a temperature of 20 °C."
 
-    The resistance comes from the line's own data with the formula of VeraGrid's compile step,
+    The resistance of a line comes from its own data with the formula of VeraGrid's compile step,
     R·(1 + alpha·(temperature - temp_base)), so it does not depend on whether the circuit was compiled at the
     operating temperature. A line whose data give no positive factor keeps its compiled resistance, with a
     warning.
 
-    :param nc: NumericalCircuit of the whole circuit, which is not modified
+    5.2: "c) The impedance of the transformers is referred to the tap-changer in main position." The compiled one
+    has the factors of the present position, and the buses are already merged if they are 0. So the impedance comes
+    from the transformer's own data, with the factors of the main position.
+
+    Interpretation: the resistance of a transformer is the rated one, without VeraGrid's correction to the
+    operating temperature. 6.3.1: the impedances "can be calculated from the rated transformer data", and 7.1.2
+    gives a temperature only for lines.
+
+    :param nc: NumericalCircuit of the whole circuit, before merging buses, which is not modified
     :param lines: Lines of the circuit
-    :param temperature: Conductor temperature (°C)
+    :param transformers: Two-winding transformers and windings of the other transformers of the circuit
+    :param temperature: Conductor temperature of the lines (°C)
     :param tolerance_mode: Impedance tolerance applied when compiling
     :param logger: Logger
-    :return: Resistance of every branch of the circuit (p.u.)
+    :return: Resistance and reactance of every branch of the circuit (p.u.), and the transformers in service whose
+             impedance in main position cannot be used: branch index -> reason
     """
-    resistance: Vec = nc.passive_branch_data.R.copy()
-    branch_index: Dict[str, int] = {idtag: k for k, idtag in enumerate(nc.passive_branch_data.idtag)}
+    branches: PassiveBranchData = nc.passive_branch_data
+    resistance: Vec = branches.R.copy()
+    reactance: Vec = branches.X.copy()
+    tap_errors: Dict[int, str] = dict()
+    branch_index: Dict[str, int] = {idtag: k for k, idtag in enumerate(branches.idtag)}
+    bus_active: BoolVec = nc.bus_data.active.astype(bool)
+    active: BoolVec = branches.active.astype(bool) & bus_active[branches.F] & bus_active[branches.T]
+
+    def tolerance_factor(tolerance: float) -> float:
+        """Factor of a resistance with a tolerance in %."""
+        if tolerance_mode == BranchImpedanceMode.Lower:
+            return 1.0 - tolerance / 100.0
+        elif tolerance_mode == BranchImpedanceMode.Upper:
+            return 1.0 + tolerance / 100.0
+        else:
+            return 1.0
 
     for line in lines:
         k: int | None = branch_index.get(line.idtag, None)
         factor: float = 1.0 + line.alpha * (temperature - line.temp_base)
 
-        if k is None or not nc.passive_branch_data.active[k]:
+        if k is None or not branches.active[k]:
             pass
         elif np.isfinite(factor) and factor > 0.0:
-            if tolerance_mode == BranchImpedanceMode.Lower:
-                factor *= 1.0 - line.tolerance / 100.0
-            elif tolerance_mode == BranchImpedanceMode.Upper:
-                factor *= 1.0 + line.tolerance / 100.0
-            else:
-                pass
-            resistance[k] = line.R * factor
+            resistance[k] = line.R * factor * tolerance_factor(line.tolerance)
         else:
             logger.add_warning(msg="IEC 60909: line resistance not converted to the conductor temperature",
                                device_class=line.device_type.value, device=line.name,
                                value=f"alpha={line.alpha}, temp_base={line.temp_base}",
                                expected_value=f"1 + alpha·({temperature} - temp_base) > 0")
 
-    return resistance
+    for transformer in transformers:
+        k = branch_index.get(transformer.idtag, None)
+        factors: Tuple[float, float] | None = get_main_position_factors(transformer.tap_changer)
+
+        if k is None or not active[k]:
+            pass
+        else:
+            factor_r, factor_x = factors if factors is not None else (1.0, 1.0)
+            resistance[k] = transformer.R * tolerance_factor(transformer.tolerance) * factor_r
+            reactance[k] = transformer.X * factor_x
+
+            if transformer.reducible:
+                pass  # its impedance is neglected, whatever the tap
+            elif factors is None:
+                tap_errors[k] = ("IEC 60909: transformers whose impedance depends on the tap, "
+                                 "without a known main position")
+            elif branches.reducible[k] and (resistance[k] != 0.0 or reactance[k] != 0.0):
+                tap_errors[k] = ("IEC 60909: transformers with impedance in main position, but merged because "
+                                 "they have none at the present tap")
+            else:
+                pass
+
+    return resistance, reactance, tap_errors
 
 
-def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc_matrix:
+def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec, reactance: Vec) -> sp.csc_matrix:
     """
     Positive-sequence nodal admittance matrix of the branches of an island.
 
@@ -137,11 +216,14 @@ def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc
     system." "g) Magnetising admittances of transformers shall be neglected in the positive- and
     negative-sequence system."
 
+    5.2: "Voltages and currents are to be converted only by the rated transformation ratio tr."
+
     Interpretation: the main position is a tap module of 1 and a tap angle of 0. The rated transformation
     ratio stays in the virtual taps, and the clock number in the vector group.
 
     :param nc: NumericalCircuit of the island
-    :param resistance: Series resistance of the branches of the island (p.u.)
+    :param resistance: Series resistance of the branches of the island (p.u.), transformers in main position
+    :param reactance: Series reactance of the branches of the island (p.u.), transformers in main position
     :return: Admittance matrix (p.u.) without any shunt element
     """
     branches = nc.passive_branch_data
@@ -149,7 +231,7 @@ def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc
 
     return compute_admittances_seq(
         R=resistance,
-        X=branches.X,
+        X=reactance,
         G=zeros,
         B=zeros,
         tap_module=np.ones(nc.nbr, dtype=float),
@@ -166,7 +248,11 @@ def compute_iec60909_admittance(nc: NumericalCircuit, resistance: Vec) -> sp.csc
     ).Ybus
 
 
-def find_lost_ratios(nc: NumericalCircuit, resistance: Vec, logger: Logger) -> BoolVec:
+def find_lost_ratios(nc: NumericalCircuit,
+                     resistance: Vec,
+                     reactance: Vec,
+                     tap_errors: Dict[int, str],
+                     logger: Logger) -> BoolVec:
     """
     Branches whose ratio or phase shift is lost when VeraGrid merges buses, making the currents wrong.
 
@@ -186,6 +272,8 @@ def find_lost_ratios(nc: NumericalCircuit, resistance: Vec, logger: Logger) -> B
     :param nc: NumericalCircuit of the whole circuit, before merging buses. In one already merged, the loops
                are not known, so every phase shift of a merged branch counts as lost.
     :param resistance: Series resistance of the branches (p.u.)
+    :param reactance: Series reactance of the branches (p.u.)
+    :param tap_errors: Transformers already refused for their tap changer: branch index -> reason
     :param logger: Logger
     :return: Mask of the branches of the circuit
     """
@@ -211,9 +299,12 @@ def find_lost_ratios(nc: NumericalCircuit, resistance: Vec, logger: Logger) -> B
         others[k] = False
         lost[k] = joined(others)[k]
 
-    for k in np.flatnonzero(merged & (np.abs(resistance + 1j * branches.X) >= MIN_BRANCH_IMPEDANCE)):
-        logger.add_warning(msg="IEC 60909: impedance neglected, the branch is declared reducible",
-                           device=branches.names[k], value=complex(resistance[k], branches.X[k]))
+    for k in np.flatnonzero(merged & (np.abs(resistance + 1j * reactance) >= MIN_BRANCH_IMPEDANCE)):
+        if k not in tap_errors:
+            logger.add_warning(msg="IEC 60909: impedance neglected, the branch is declared reducible",
+                               device=branches.names[k], value=complex(resistance[k], reactance[k]))
+        else:
+            pass
 
     return lost
 
@@ -341,9 +432,11 @@ def log_iec60909_scope(left_out: Dict[str, Tuple[str, str]], logger: Logger) -> 
 
 def short_circuit_iec60909(nc: NumericalCircuit,
                            resistance: Vec,
+                           reactance: Vec,
                            bus_index: int,
                            circuit_nc: NumericalCircuit,
                            circuit_bus_index: int,
+                           tap_errors: Dict[int, str],
                            lost_ratios: BoolVec,
                            fault_type: FaultType,
                            fault_impedance: complex,
@@ -372,10 +465,13 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     is that of the bus of the event, not that of the bus it was merged into.
 
     :param nc: NumericalCircuit of the island
-    :param resistance: Series resistance of the branches of the island (p.u.)
+    :param resistance: Series resistance of the branches of the island (p.u.), transformers in main position
+    :param reactance: Series reactance of the branches of the island (p.u.), transformers in main position
     :param bus_index: Faulted bus index in the island: the bus that represents the merged ones
     :param circuit_nc: NumericalCircuit of the whole circuit, already split into islands
     :param circuit_bus_index: Index of the bus of the event in the whole circuit
+    :param tap_errors: Transformers of the whole circuit without a usable impedance in main position: branch
+                       index -> reason
     :param lost_ratios: Branches of the whole circuit whose ratio or phase shift was lost merging buses
     :param fault_type: FaultType
     :param fault_impedance: Fault impedance of the event (p.u.)
@@ -414,13 +510,28 @@ def short_circuit_iec60909(nc: NumericalCircuit,
         pass
 
     # Converters join AC and DC buses in one island, but only AC branches carry the short-circuit current.
-    y_branches: sp.csc_matrix = compute_iec60909_admittance(nc=nc, resistance=resistance)
+    y_branches: sp.csc_matrix = compute_iec60909_admittance(nc=nc, resistance=resistance, reactance=reactance)
     _, labels = connected_components(abs(y_branches), directed=False)
     connected: BoolVec = labels == labels[bus_index]
 
+    # Before the other checks: without a usable impedance, those of the transformer mean nothing
+    circuit_branches = circuit_nc.passive_branch_data
+    connected_buses: IntVec = nc.bus_data.original_idx[connected]
+    tap_branches: IntVec = np.array(list(tap_errors), dtype=int)
+    tap_branches = tap_branches[np.isin(circuit_branches.F[tap_branches], connected_buses)]
+    if len(tap_branches) > 0:
+        for reason in sorted({tap_errors[k] for k in tap_branches}):
+            logger.add_error(msg=reason, device=name,
+                             value=", ".join(circuit_branches.names[k] for k in tap_branches
+                                             if tap_errors[k] == reason),
+                             expected_value="Impedance factors above 0, and a main position with tap module 1")
+        return None
+    else:
+        pass
+
     branches = nc.passive_branch_data
     short_branches: StrVec = branches.names[connected[branches.F]
-                                            & (np.abs(resistance + 1j * branches.X) < MIN_BRANCH_IMPEDANCE)]
+                                            & (np.abs(resistance + 1j * reactance) < MIN_BRANCH_IMPEDANCE)]
     if len(short_branches) > 0:
         logger.add_error(msg="IEC 60909: branches without impedance connected to the faulted bus",
                          device=name, value=", ".join(short_branches), expected_value="Impedance, or a switch")
@@ -428,9 +539,7 @@ def short_circuit_iec60909(nc: NumericalCircuit,
     else:
         pass
 
-    circuit_branches = circuit_nc.passive_branch_data
-    lost_branches: StrVec = circuit_branches.names[
-        lost_ratios & np.isin(circuit_branches.F, nc.bus_data.original_idx[connected])]
+    lost_branches: StrVec = circuit_branches.names[lost_ratios & np.isin(circuit_branches.F, connected_buses)]
     if len(lost_branches) > 0:
         logger.add_error(msg="IEC 60909: branches whose ratio or phase shift is lost merging their buses",
                          device=name, value=", ".join(lost_branches),
