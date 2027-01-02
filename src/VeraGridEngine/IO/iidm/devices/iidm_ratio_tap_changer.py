@@ -65,7 +65,7 @@ class IidmRatioTapChanger:
         self,
         low_tap_position: int = 0,
         tap_position: int = 0,
-        load_tap_changing_capabilities: bool = False,
+        load_tap_changing_capabilities: bool | None = False,
         regulating: bool = False,
         regulation_mode: RatioRegulationMode = RatioRegulationMode.VOLTAGE,
         regulation_value: float | None = None,
@@ -78,7 +78,7 @@ class IidmRatioTapChanger:
 
         :param low_tap_position: Lowest tap index.
         :param tap_position: Current tap index.
-        :param load_tap_changing_capabilities: OLTC capability flag.
+        :param load_tap_changing_capabilities: OLTC capability flag, None when the file does not give it.
         :param regulating: Regulating active flag.
         :param regulation_mode: RatioRegulationMode enum.
         :param regulation_value: Regulation target value.
@@ -88,7 +88,7 @@ class IidmRatioTapChanger:
         """
         self.lowTapPosition: int = low_tap_position
         self.tapPosition: int = tap_position
-        self.loadTapChangingCapabilities: bool = load_tap_changing_capabilities
+        self.loadTapChangingCapabilities: bool | None = load_tap_changing_capabilities
         self.regulating: bool = regulating
         self.regulationMode: RatioRegulationMode = regulation_mode
         self.regulationValue: float | None = regulation_value

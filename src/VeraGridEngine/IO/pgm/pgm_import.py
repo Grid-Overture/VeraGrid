@@ -12,6 +12,7 @@ import pandas as pd
 from VeraGridEngine.basic_structures import Logger
 from VeraGridEngine.Devices import Bus, Line, Load, Shunt, StaticGenerator, Transformer2W
 from VeraGridEngine.Devices.multi_circuit import MultiCircuit
+from VeraGridEngine.IO.base.short_circuit_data import set_neutral_impedance
 
 
 def read_pgm_data(file_name: str) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
@@ -80,6 +81,34 @@ def read_pgm_data(file_name: str) -> tuple[dict[str, list[dict[str, Any]]], dict
     else:
         pass
     return normalized, updates
+
+
+def set_pgm_neutral(transformer: Transformer2W, row: dict[str, Any], side: str, logger: Logger) -> None:
+    """Set the neutral impedance of a winding with its neutral out, in Ohm of its side.
+
+    Interpretation: NaN and null are missing values, as the exporter of VeraGrid does not fill these fields.
+
+    :param transformer: Transformer to fill.
+    :param row: PGM transformer record.
+    :param side: 'from' or 'to'.
+    :param logger: Destination for conversion warnings.
+    :return: None.
+    """
+    wye_n: int = 1
+    zigzag_n: int = 4
+    values: list[float | None] = list()
+    for name in ('r_grounding_' + side, 'x_grounding_' + side):
+        value: Any = row.get(name, None)
+        try:
+            number: float | None = None if value is None else float(value)
+        except (TypeError, ValueError):
+            number = math.inf  # not missing: it is logged and left without data
+        values.append(None if number is None or math.isnan(number) else number)
+    if row.get('winding_' + side, None) in (wye_n, zigzag_n):
+        set_neutral_impedance(device=transformer, r_name='Rn_' + side[0], x_name='Xn_' + side[0],
+                              r=values[0], x=values[1], logger=logger)
+    else:
+        pass
 
 
 def convert_pgm_snapshot(inputs: dict[str, list[dict[str, Any]]], base_mva: float,
@@ -191,6 +220,8 @@ def convert_pgm_snapshot(inputs: dict[str, list[dict[str, Any]]], base_mva: floa
             r=resistance, x=math.sqrt(max(0.0, impedance ** 2 - resistance ** 2)),
             tap_phase=math.radians(float(row['clock']) * 30.0),
         )
+        set_pgm_neutral(transformer=transformer, row=row, side='from', logger=logger)
+        set_pgm_neutral(transformer=transformer, row=row, side='to', logger=logger)
         circuit.add_transformer2w(transformer)
     if inputs.get('transformer'):
         logger.add_warning('PGM transformer winding, tap and no-load details are not fully represented')

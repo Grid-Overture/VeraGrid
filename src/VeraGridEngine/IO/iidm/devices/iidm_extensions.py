@@ -59,6 +59,7 @@ class IidmRawExtension:
         "identifiable_id",
         "extension_name",
         "attributes",
+        "children",
     )
 
     def __init__(
@@ -66,6 +67,7 @@ class IidmRawExtension:
         identifiable_id: str = "",
         extension_name: str = "",
         attributes: List[Tuple[str, str]] | None = None,
+        children: List[Tuple[str, List[Tuple[str, str]]]] | None = None,
     ) -> None:
         """
         Initialize a generic IIDM extension record.
@@ -73,7 +75,9 @@ class IidmRawExtension:
         :param identifiable_id: Target identifiable ID.
         :param extension_name: XML tag name of the extension.
         :param attributes: List of (key, value) attribute pairs.
+        :param children: List of (tag, attribute pairs) of the elements inside the extension.
         """
         self.identifiable_id: str = identifiable_id
         self.extension_name: str = extension_name
         self.attributes: List[Tuple[str, str]] = list() if attributes is None else attributes
+        self.children: List[Tuple[str, List[Tuple[str, str]]]] = list() if children is None else children
