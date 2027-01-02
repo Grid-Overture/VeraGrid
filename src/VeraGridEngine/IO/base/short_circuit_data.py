@@ -13,17 +13,20 @@ from __future__ import annotations
 import math
 
 from VeraGridEngine.Devices.Branches.transformer import Transformer2W
+from VeraGridEngine.Devices.Injections.external_grid import ExternalGrid
 from VeraGridEngine.Devices.Parents.synchronous_machine_parent import SynchronousMachineParent
 from VeraGridEngine.basic_structures import Logger
+from VeraGridEngine.data_logger import DataLogger
 from VeraGridEngine.enumerations import TapChangerSwitching
 
 
-def set_machine_value(machine: SynchronousMachineParent, prop_name: str, value: float | None, logger: Logger,
-                      zero_is_data: bool = False, maximum: float = math.inf) -> None:
+def set_short_circuit_value(device: SynchronousMachineParent | ExternalGrid, prop_name: str, value: float | None,
+                            logger: Logger | DataLogger, zero_is_data: bool = False,
+                            maximum: float = math.inf) -> None:
     """
-    Set one datum of a machine that cannot be negative.
+    Set one datum of a machine or an external grid that cannot be negative.
 
-    :param machine: Machine to fill
+    :param device: Machine or external grid to fill
     :param prop_name: Name of its property
     :param value: Value in the units of the property, None when the file has none
     :param logger: Logger
@@ -33,14 +36,14 @@ def set_machine_value(machine: SynchronousMachineParent, prop_name: str, value: 
     if value is None or (value == 0.0 and not zero_is_data):
         pass
     elif math.isfinite(value) and 0.0 <= value <= maximum:
-        setattr(machine, prop_name, value)
+        setattr(device, prop_name, value)
     else:
-        logger.add_warning("Short-circuit datum out of range, left without data", device=machine.name,
-                           device_class=machine.device_type.value, device_property=prop_name, value=value)
+        logger.add_warning("Short-circuit datum out of range, left without data", device=device.name,
+                           device_class=device.device_type.value, device_property=prop_name, value=value)
 
 
 def set_neutral_impedance(device: SynchronousMachineParent | Transformer2W, r_name: str, x_name: str,
-                          r: float | None, x: float | None, logger: Logger) -> None:
+                          r: float | None, x: float | None, logger: Logger | DataLogger) -> None:
     """
     Set the impedance between a neutral and earth: both values or none of them, and 0 is a real value.
 

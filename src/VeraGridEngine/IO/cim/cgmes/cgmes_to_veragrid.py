@@ -48,6 +48,8 @@ import VeraGridEngine.IO.cim.cgmes.CgmestoVeraGrid.ncp_instructions as ncp_instr
 import VeraGridEngine.IO.cim.cgmes.CgmestoVeraGrid.ncp_availability as ncp_availability
 
 from VeraGridEngine.data_logger import DataLogger
+from VeraGridEngine.IO.base.short_circuit_data import (get_tap_changer_switching, set_neutral_impedance,
+                                                       set_short_circuit_value)
 from VeraGridEngine.enumerations import TapChangerTypes, TapPhaseControl, TapModuleControl, ShuntControlMode
 
 
@@ -1067,6 +1069,158 @@ def get_cgmes_property_value(cgmes_elm: CGMES_ASSETS, property_name: str, fallba
         return default_value
     else:
         return fallback
+
+
+def get_cgmes_given_number(cgmes_elm: CGMES_ASSETS, property_name: str) -> float | None:
+    """
+    Read a number only if the file gives it, without the design-time default that stands for a missing one.
+
+    :param cgmes_elm: CGMES element
+    :param property_name: Name of its property
+    :return: Number, or None when the file has none or it cannot be read, which the parser has already logged
+    """
+    value = getattr(cgmes_elm, property_name, None)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    else:
+        return None
+
+
+def set_cgmes_machine_short_circuit_data(cgmes_elm: CGMES_ASSETS, gcdev_elm: gcdev.Generator,
+                                         logger: DataLogger) -> None:
+    """
+    Set the IEC 60909 data of a CGMES SynchronousMachine.
+
+    :param cgmes_elm: CGMES SynchronousMachine
+    :param gcdev_elm: Generator to fill
+    :param logger: DataLogger
+    """
+    set_short_circuit_value(device=gcdev_elm, prop_name="Vnom", logger=logger,
+                            value=get_cgmes_given_number(cgmes_elm, "ratedU"))
+    set_short_circuit_value(device=gcdev_elm, prop_name="Pfnom", logger=logger, maximum=1.0,
+                            value=get_cgmes_given_number(cgmes_elm, "ratedPowerFactor"))
+    set_short_circuit_value(device=gcdev_elm, prop_name="Rg", logger=logger, zero_is_data=True,
+                            value=get_cgmes_given_number(cgmes_elm, "r"))
+    set_short_circuit_value(device=gcdev_elm, prop_name="Vreg_range", logger=logger,
+                            value=get_cgmes_given_number(cgmes_elm, "voltageRegulationRange"))
+
+    x_subtransient = get_cgmes_given_number(cgmes_elm, "satDirectSubtransX")
+    rated_power = get_cgmes_given_number(cgmes_elm, "ratedS")
+    if x_subtransient is None or (rated_power is not None and rated_power > 0.0):
+        set_short_circuit_value(device=gcdev_elm, prop_name="Xdpp", value=x_subtransient, logger=logger)
+    else:
+        # Snom is not the rated power here, so it is not the base of the reactance
+        logger.add_warning(msg="Subtransient reactance without the rated power of its base, left without data",
+                           device=cgmes_elm.rdfid, device_class=cgmes_elm.tpe, device_property="satDirectSubtransX",
+                           value=x_subtransient)
+
+    if getattr(cgmes_elm, "earthing", None) is True:
+        # r0 and x0 are not imported, so R0 and X0 have no neutral to take out
+        set_neutral_impedance(device=gcdev_elm, r_name="Rn", x_name="Xn", logger=logger,
+                              r=get_cgmes_given_number(cgmes_elm, "earthingStarPointR"),
+                              x=get_cgmes_given_number(cgmes_elm, "earthingStarPointX"))
+    else:
+        pass
+
+
+def set_cgmes_external_grid_short_circuit_data(cgmes_elm: CGMES_ASSETS, gcdev_elm: gcdev.ExternalGrid,
+                                               logger: DataLogger) -> None:
+    """
+    Set the IEC 60909 data of a CGMES ExternalNetworkInjection.
+
+    Interpretation: the "max" and "min" ratios are those of the maximum and minimum current, and voltageFactor, which
+    is one value, is the factor of each current given.
+
+    Interpretation: a ratio of 0 is a value only with the current of its case; files write 0 in all the data of a case
+    that they do not have.
+
+    :param cgmes_elm: CGMES ExternalNetworkInjection
+    :param gcdev_elm: External grid to fill
+    :param logger: DataLogger
+    """
+    for case in ("max", "min"):
+        current = get_cgmes_given_number(cgmes_elm, case + "InitialSymShCCurrent")  # A
+        has_current: bool = current is not None and current > 0.0
+        set_short_circuit_value(device=gcdev_elm, prop_name="Ikq_" + case, logger=logger,
+                                value=None if current is None else current / 1000.0)
+        set_short_circuit_value(device=gcdev_elm, prop_name="RX_" + case, logger=logger, zero_is_data=has_current,
+                                value=get_cgmes_given_number(cgmes_elm, case + "R1ToX1Ratio"))
+        set_short_circuit_value(device=gcdev_elm, prop_name="Z0Z1_" + case, logger=logger,
+                                value=get_cgmes_given_number(cgmes_elm, case + "Z0ToZ1Ratio"))
+        set_short_circuit_value(device=gcdev_elm, prop_name="R0X0_" + case, logger=logger, zero_is_data=has_current,
+                                value=get_cgmes_given_number(cgmes_elm, case + "R0ToX0Ratio"))
+        if has_current:
+            set_short_circuit_value(device=gcdev_elm, prop_name="c_" + case, logger=logger,
+                                    value=get_cgmes_given_number(cgmes_elm, "voltageFactor"))
+        else:
+            pass
+
+
+def set_cgmes_transformer_end_neutral(transformer_end: CGMES_POWER_TRANSFORMER_END, gcdev_elm: gcdev.Transformer2W,
+                                      at_from: bool, logger: DataLogger) -> None:
+    """
+    Set the neutral impedance of a transformer end, in Ohm of its side.
+
+    Interpretation: "grounded" says whether the neutral is earthed, solidly or through rground and xground. With
+    "grounded" and neither of them, whether the earth is solid is not known, and the neutral is left without data.
+
+    :param transformer_end: CGMES PowerTransformerEnd
+    :param gcdev_elm: Transformer or winding to fill
+    :param at_from: Is the end at the from side?
+    :param logger: DataLogger
+    """
+    r = get_cgmes_given_number(transformer_end, "rground")
+    x = get_cgmes_given_number(transformer_end, "xground")
+    has_neutral: bool = transformer_end.connectionKind in (cgmes_enums.WindingConnection.Yn,
+                                                           cgmes_enums.WindingConnection.Zn)
+    if has_neutral and transformer_end.grounded is True:
+        set_neutral_impedance(device=gcdev_elm, r_name="Rn_f" if at_from else "Rn_t",
+                              x_name="Xn_f" if at_from else "Xn_t", r=r, x=x, logger=logger)
+    elif r or x:
+        logger.add_warning(msg="Neutral impedance of an end that is not earthed, left without data",
+                           device=transformer_end.rdfid, device_class=transformer_end.tpe,
+                           device_property="rground, xground", value=f"{r}, {x}")
+    else:
+        pass
+
+
+def set_cgmes_transformer2w_neutrals(transformer_ends: List[CGMES_POWER_TRANSFORMER_END],
+                                     gcdev_elm: gcdev.Transformer2W,
+                                     bus_dict: Dict[str, gcdev.Bus],
+                                     cgmes_model: CgmesCircuit,
+                                     logger: DataLogger) -> None:
+    """
+    Set the neutral impedance of both ends of a transformer, each on the side of the bus of its own terminal: the order
+    of the ends and that of the terminals may differ.
+
+    :param transformer_ends: Both CGMES PowerTransformerEnd
+    :param gcdev_elm: Transformer to fill
+    :param bus_dict: Dictionary of buses
+    :param cgmes_model: CgmesCircuit
+    :param logger: DataLogger
+    """
+    find_bus = (find_terminal_bus_connectivity_priority if cgmes_model.cgmes_version == CGMESVersions.v3_0_0
+                else find_terminal_bus)
+    for transformer_end in transformer_ends:
+        bus = None
+        if transformer_end.Terminal is not None:
+            bus = find_bus(cgmes_terminal=transformer_end.Terminal, bus_dict=bus_dict,
+                           TopologicalNode_tpe=cgmes_model.cgmes_assets.class_dict.get("TopologicalNode"),
+                           DCTopologicalNode_tpe=cgmes_model.cgmes_assets.class_dict.get("DCTopologicalNode"))
+        else:
+            pass
+
+        at_from: bool = bus is gcdev_elm.bus_from
+        at_to: bool = bus is gcdev_elm.bus_to
+        if at_from != at_to:
+            set_cgmes_transformer_end_neutral(transformer_end=transformer_end, gcdev_elm=gcdev_elm,
+                                              at_from=at_from, logger=logger)
+        elif transformer_end.grounded is True:
+            logger.add_warning(msg="Side of the transformer end not found, its neutral is left without data",
+                               device=transformer_end.rdfid, device_class=transformer_end.tpe,
+                               device_property="Terminal")
+        else:
+            pass
 
 
 def parse_contingency_equipment_status(contingent_status: str | None,
@@ -2944,6 +3098,11 @@ def get_gcdev_generators(cgmes_model: CgmesCircuit,
                 )
                 gcdev_elm.control_bus = controlled_bus
 
+                if isinstance(cgmes_elm, cgmes_model.assets.SynchronousMachine):
+                    set_cgmes_machine_short_circuit_data(cgmes_elm=cgmes_elm, gcdev_elm=gcdev_elm, logger=logger)
+                else:
+                    pass
+
                 gcdev_model.add_generator(bus=calc_node, api_obj=gcdev_elm)
 
                 if technology:
@@ -3071,6 +3230,12 @@ def get_gcdev_external_grids(cgmes_model: CgmesCircuit,
                                                Vm=vm,
                                                P=p_value,
                                                Q=q_value)
+
+                if isinstance(cgmes_elm, cgmes_model.assets.ExternalNetworkInjection):
+                    set_cgmes_external_grid_short_circuit_data(cgmes_elm=cgmes_elm, gcdev_elm=gcdev_elm,
+                                                               logger=logger)
+                else:
+                    pass
 
                 gcdev_model.add_external_grid(bus=calc_node, api_obj=gcdev_elm)
             else:
@@ -3673,6 +3838,9 @@ def get_gcdev_ac_transformers(cgmes_model: CgmesCircuit,
                     # set_tap_changer_values(windings=windings,
                     #                        gcdev_trafo=gcdev_elm)
 
+                    set_cgmes_transformer2w_neutrals(transformer_ends=windings, gcdev_elm=gcdev_elm,
+                                                     bus_dict=bus_dict, cgmes_model=cgmes_model, logger=logger)
+
                     gcdev_model.add_transformer2w(gcdev_elm)
                 else:
                     logger.add_error(msg='Not exactly two terminals',
@@ -3786,6 +3954,11 @@ def get_gcdev_ac_transformers(cgmes_model: CgmesCircuit,
                     gcdev_elm.winding3.G0 = g03
                     gcdev_elm.winding3.B0 = b03
                     gcdev_elm.winding3.rate = float(windings[2].ratedS)
+
+                    # the external side of a winding is its from side
+                    set_cgmes_transformer_end_neutral(windings[0], gcdev_elm.winding1, at_from=True, logger=logger)
+                    set_cgmes_transformer_end_neutral(windings[1], gcdev_elm.winding2, at_from=True, logger=logger)
+                    set_cgmes_transformer_end_neutral(windings[2], gcdev_elm.winding3, at_from=True, logger=logger)
 
                     try:
                         gcdev_elm.fill_from_star(r1=r1, r2=r2, r3=r3, x1=x1, x2=x2, x3=x3)
@@ -4071,6 +4244,7 @@ def get_transformer_tap_changers(cgmes_model: CgmesCircuit,
                         asymmetry_angle=asymmetry_angle,
                         tc_type=tc_type
                     )
+                    gcdev_trafo.tap_changer.switching = get_tap_changer_switching(on_load=tap_changer.ltcFlag)
                     apply_ratio_tap_changer_table_points(
                         tap_changer=tap_changer,
                         gcdev_tap_changer=gcdev_trafo.tap_changer,
@@ -4151,6 +4325,7 @@ def get_transformer_tap_changers(cgmes_model: CgmesCircuit,
                             # asymmetry_angle=90,
                             tc_type=tc_type
                         )
+                        winding_w_tc.tap_changer.switching = get_tap_changer_switching(on_load=tap_changer.ltcFlag)
                         apply_ratio_tap_changer_table_points(
                             tap_changer=tap_changer,
                             gcdev_tap_changer=winding_w_tc.tap_changer,

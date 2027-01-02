@@ -45,8 +45,8 @@ import VeraGridEngine.Devices as dev
 
 
 from VeraGridEngine.basic_structures import Logger
-from VeraGridEngine.IO.base.short_circuit_data import (set_machine_neutral_in_total, set_machine_value,
-                                                       set_neutral_impedance)
+from VeraGridEngine.IO.base.short_circuit_data import (set_machine_neutral_in_total, set_neutral_impedance,
+                                                       set_short_circuit_value)
 
 from VeraGridEngine.IO.dgs.parser.equipment.dgs_shunt_admittance import DgsShuntTopology, get_elmshnt_step_admittance
 
@@ -997,15 +997,15 @@ def _set_machine_short_circuit_data(gen: dev.Generator, typsym: TypSym, logger: 
     :param typsym: Synchronous machine type.
     :param logger: Logger.
     """
-    set_machine_value(machine=gen, prop_name='Vnom', value=typsym.ugn, logger=logger)
-    set_machine_value(machine=gen, prop_name='Pfnom', value=typsym.cosn, logger=logger, maximum=1.0)
+    set_short_circuit_value(device=gen, prop_name='Vnom', value=typsym.ugn, logger=logger)
+    set_short_circuit_value(device=gen, prop_name='Pfnom', value=typsym.cosn, logger=logger, maximum=1.0)
 
     # xdsss is the saturated one and xdss the unsaturated one, both in p.u. of the machine
-    set_machine_value(machine=gen, prop_name='Xdpp', value=typsym.xdsss, logger=logger)
+    set_short_circuit_value(device=gen, prop_name='Xdpp', value=typsym.xdsss, logger=logger)
 
     if typsym.rstr_is_given and typsym.ugn > 0.0 and typsym.sgn > 0.0:
-        set_machine_value(machine=gen, prop_name='Rg', value=typsym.rstr * typsym.ugn ** 2 / typsym.sgn,
-                          logger=logger, zero_is_data=True)
+        set_short_circuit_value(device=gen, prop_name='Rg', value=typsym.rstr * typsym.ugn ** 2 / typsym.sgn,
+                                logger=logger, zero_is_data=True)
     else:
         pass
 
